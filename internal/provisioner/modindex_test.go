@@ -157,3 +157,51 @@ func TestRenderModMetadata_Stable(t *testing.T) {
 		t.Errorf("file should exist: %v", err)
 	}
 }
+
+// Round-tripping a Modrinth .pw.toml must recover Source as
+// MOD_SOURCE_MODRINTH (was UNSPECIFIED before the parser learned
+// about the update.<platform> section).
+func TestReadModMetadata_InfersSource(t *testing.T) {
+	dataPath := t.TempDir()
+	mr := ModMetadata{
+		Slug:        "lithium",
+		DisplayName: "Lithium",
+		Platform:    "modrinth",
+		ProjectID:   "gvQKMk3m",
+		VersionID:   "abc123",
+		Hash:        "0123",
+		HashAlgo:    "sha1",
+		URL:         "https://cdn.modrinth.com/data/gvQKMk3m/versions/abc123/lithium.jar",
+	}
+	if err := WriteModMetadata(dataPath, mr); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	out, err := ReadModMetadata(dataPath, "lithium")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if out.Source != v1.ModSource_MOD_SOURCE_MODRINTH {
+		t.Errorf("modrinth source not inferred: got %v want MODRINTH", out.Source)
+	}
+
+	cf := ModMetadata{
+		Slug:        "jei",
+		DisplayName: "JEI",
+		Platform:    "curseforge",
+		ProjectID:   "238222",
+		VersionID:   "987654",
+		Hash:        "1",
+		HashAlgo:    "murmur2",
+		URL:         "https://edge.forgecdn.net/files/1234/jei.jar",
+	}
+	if err := WriteModMetadata(dataPath, cf); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	out, err = ReadModMetadata(dataPath, "jei")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if out.Source != v1.ModSource_MOD_SOURCE_CURSEFORGE {
+		t.Errorf("curseforge source not inferred: got %v want CURSEFORGE", out.Source)
+	}
+}
