@@ -637,6 +637,19 @@ enum IconSource {
   ICON_SOURCE_MODPACK = 2 [(discopanel.options.v1.value) = {label: "Modpack"}];
 }
 
+// Where a server mod's install origin lives
+enum ModSource {
+  option (discopanel.options.v1.enum_type) = {label: "Mod Source"};
+  MOD_SOURCE_UNSPECIFIED = 0 [(discopanel.options.v1.value) = {label: "Unknown"}];
+  // The user uploaded a jar via the panel; source is unverified
+  MOD_SOURCE_MANUAL = 1 [(discopanel.options.v1.value) = {label: "Manual"}];
+  // Fingerprint lookup against an indexer adopted a project
+  MOD_SOURCE_CURSEFORGE = 2 [(discopanel.options.v1.value) = {label: "CurseForge"}];
+  MOD_SOURCE_MODRINTH = 3 [(discopanel.options.v1.value) = {label: "Modrinth"}];
+  // The mod ships with the linked modpack
+  MOD_SOURCE_MODPACK = 4 [(discopanel.options.v1.value) = {label: "Modpack"}];
+}
+
 // Stability channel of a modpack file
 enum ReleaseType {
   option (discopanel.options.v1.enum_type) = {label: "Release Type"};
@@ -738,6 +751,9 @@ enum ServerActionKind {
   SERVER_ACTION_KIND_PROVISION_MC_VERSION = 43 [(discopanel.options.v1.value) = {label: "Version Pinned"}];
   SERVER_ACTION_KIND_MODPACK_UPDATE_AVAILABLE = 44 [(discopanel.options.v1.value) = {label: "Modpack Update Available"}];
   SERVER_ACTION_KIND_PROVISION_SWEEP = 45 [(discopanel.options.v1.value) = {label: "Stale Pack Files Removed"}];
+  SERVER_ACTION_KIND_MOD_UPDATE_AVAILABLE = 46 [(discopanel.options.v1.value) = {label: "Mod Update Available"}];
+  SERVER_ACTION_KIND_MOD_UPDATED = 47 [(discopanel.options.v1.value) = {label: "Mod Updated"}];
+  SERVER_ACTION_KIND_MOD_METADATA_ADOPTED = 48 [(discopanel.options.v1.value) = {label: "Mod Source Identified"}];
 }
 
 // One container port for servers and modules alike
@@ -1344,6 +1360,40 @@ message Mod {
   google.protobuf.Timestamp updated_at = 12 [(protogorm.v1.db) = {tag: "autoUpdateTime"}];
   bool enabled = 13 [(protogorm.v1.db) = {tag: "default:true"}];
   Server server = 14 [(protogorm.v1.db) = {tag: "constraint:OnDelete:CASCADE"}];
+  // Source tracking for update checks
+  ModSource mod_source = 15 [(protogorm.v1.db) = {tag: "default:1"}];
+  // Platform-native project id (CurseForge modId or Modrinth project slug/id)
+  string source_project_id = 16;
+  // Platform-native version id (CurseForge fileId or Modrinth versionId)
+  string source_version_id = 17;
+  // Display slug for the project (used for the packwiz .pw.toml filename)
+  string source_slug = 18;
+  // Resolved download URL captured at install time
+  string source_url = 19;
+  // Hash of the file on disk so update checks can diff without re-downloading
+  string source_hash = 20;
+  // Hash algorithm paired with source_hash: "sha1", "sha512", or "murmur2"
+  string source_hash_algo = 21;
+  // Most recent update advertisement from CheckModUpdates, null when none
+  ModUpdate update = 22 [(protogorm.v1.db) = {skip: true}];
+}
+
+// Available upgrade for a single installed mod
+message ModUpdate {
+  string file_name = 1;
+  // Newest known version number from the source platform
+  string latest_version = 2;
+  // Version id to install (Modrinth versionId, or CurseForge fileId)
+  string latest_version_id = 3;
+  // Direct download URL for the newer file
+  string download_url = 4;
+  // Hash the panel will verify against after download
+  string latest_hash = 5;
+  string latest_hash_algo = 6;
+  // Display name and version for the UI
+  string latest_display_name = 7;
+  // True when the user chose to skip this mod for future checks
+  bool ignored = 8;
 }
 
 // Scheduled task definition

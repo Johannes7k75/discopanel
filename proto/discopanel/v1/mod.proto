@@ -4,6 +4,7 @@ package discopanel.v1;
 
 import "discopanel/options/v1/options.proto";
 import "discopanel/v1/storage.proto";
+import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/discohaus/discopanel/pkg/proto/discopanel/v1;discopanelv1";
 
@@ -57,6 +58,70 @@ service ModService {
       object_id_field: "server_id"
     };
   }
+  // Search a mod indexer for projects (CurseForge or Modrinth)
+  rpc SearchMods(SearchModsRequest) returns (SearchModsResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // List a project's available versions on a single indexer
+  rpc GetModVersions(GetModVersionsRequest) returns (GetModVersionsResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Install a mod chosen from a search result (or a known project id)
+  rpc InstallModFromIndexer(InstallModFromIndexerRequest) returns (InstallModResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_CREATE
+      object_id_field: "server_id"
+    };
+  }
+  // Check every installed mod for a newer version on its source platform
+  rpc CheckModUpdates(CheckModUpdatesRequest) returns (CheckModUpdatesResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Apply one or more advertised updates in a single call
+  rpc ApplyModUpdates(ApplyModUpdatesRequest) returns (ApplyModUpdatesResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_UPDATE
+      object_id_field: "server_id"
+    };
+  }
+  // Fingerprint a manually-uploaded mod and adopt the source it matches
+  rpc EnsureModMetadata(EnsureModMetadataRequest) returns (EnsureModMetadataResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_UPDATE
+      object_id_field: "server_id"
+    };
+  }
+  // Toggle the per-mod update ignore flag
+  rpc DismissModUpdate(DismissModUpdateRequest) returns (DismissModUpdateResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_UPDATE
+      object_id_field: "server_id"
+    };
+  }
+}
+
+// Which indexer backs a mod lookup
+enum ModIndexer {
+  option (discopanel.options.v1.enum_type) = {label: "Mod Indexer"};
+  MOD_INDEXER_UNSPECIFIED = 0 [(discopanel.options.v1.value) = {label: "Unknown"}];
+  MOD_INDEXER_CURSEFORGE = 1 [(discopanel.options.v1.value) = {label: "CurseForge"}];
+  MOD_INDEXER_MODRINTH = 2 [(discopanel.options.v1.value) = {label: "Modrinth"}];
 }
 
 // Server mods request
@@ -119,6 +184,12 @@ message UpdateModRequest {
   string server_id = 1;
   string mod_id = 2;
   optional bool enabled = 5;
+  // Optional hint: which provider this mod came from, used when adopting metadata
+  // for a manually-uploaded jar the user just confirmed
+  optional ModIndexer source_indexer = 6;
+  // Optional project/version ids when the user is adopting a known project
+  optional string source_project_id = 7;
+  optional string source_version_id = 8;
 }
 
 // Updated mod
@@ -135,4 +206,150 @@ message DeleteModRequest {
 // Deletion confirmation
 message DeleteModResponse {
   string message = 1;
+}
+
+// Search a mod indexer for projects
+message SearchModsRequest {
+  string server_id = 1;
+  ModIndexer indexer = 2;
+  string query = 3;
+  string game_version = 4;
+  // Comma-separated loader list, e.g. "fabric,forge"
+  string loader = 5;
+  int32 page = 6;
+  int32 page_size = 7;
+}
+
+// A single search hit from a mod indexer
+message ModSearchResult {
+  ModIndexer indexer = 1;
+  // Platform-native project id (CurseForge modId or Modrinth slug/id)
+  string project_id = 2;
+  // Display slug for the URL/folder
+  string slug = 3;
+  string title = 4;
+  string description = 5;
+  string author = 6;
+  // Resolved thumbnail URL when available
+  string icon_url = 7;
+  int32 downloads = 8;
+  // Authors or categories surfaced in the picker UI
+  repeated string categories = 9;
+  // Comma-separated loader list (filled when the API returns it)
+  string loaders = 10;
+  // Comma-separated game-version list
+  string game_versions = 11;
+  // Source URL to the project page
+  string page_url = 12;
+}
+
+// Search results page
+message SearchModsResponse {
+  repeated ModSearchResult results = 1;
+  int32 total = 2;
+  int32 page = 3;
+  int32 page_size = 4;
+}
+
+// List a project's available versions
+message GetModVersionsRequest {
+  string server_id = 1;
+  ModIndexer indexer = 2;
+  string project_id = 3;
+  string game_version = 4;
+  string loader = 5;
+}
+
+// A single mod version from an indexer
+message ModVersion {
+  ModIndexer indexer = 1;
+  // Platform-native version id
+  string version_id = 2;
+  string display_name = 3;
+  string version_number = 4;
+  ReleaseType release_type = 5;
+  google.protobuf.Timestamp file_date = 6;
+  int32 downloads = 7;
+  // Direct download URL
+  string download_url = 8;
+  // Primary file name to install as
+  string file_name = 9;
+  // Hash + algorithm for integrity verification
+  string hash = 10;
+  string hash_algo = 11;
+  // Game versions and loaders this file supports
+  repeated string game_versions = 12;
+  repeated string loaders = 13;
+  // Modrinth-only: list of project dependency ids
+  repeated string dependencies = 14;
+}
+
+// Project version list
+message GetModVersionsResponse {
+  repeated ModVersion versions = 1;
+}
+
+// Install a mod selected from a search result
+message InstallModFromIndexerRequest {
+  string server_id = 1;
+  ModIndexer indexer = 2;
+  string project_id = 3;
+  string version_id = 4;
+  // Optional override of the on-disk file name; defaults to the version's file_name
+  string file_name = 5;
+}
+
+// Run an update scan
+message CheckModUpdatesRequest {
+  string server_id = 1;
+  // If true, do not persist the update flag on the mod row
+  bool dry_run = 2;
+}
+
+// One result per mod with an update available (plus ignoreds so the UI can render badges)
+message CheckModUpdatesResponse {
+  repeated Mod mods = 1;
+  int64 checked_at_ms = 2;
+}
+
+// Apply one or more advertised updates in a single call
+message ApplyModUpdatesRequest {
+  string server_id = 1;
+  // file_names to update. Each must have a `mod.update` advertisement on the mod row.
+  repeated string file_names = 2;
+}
+
+message ApplyModUpdatesResponse {
+  repeated Mod mods = 1;
+  repeated string failed = 2;
+  string message = 3;
+}
+
+// Fingerprint a manually-uploaded mod jar and try to adopt a known project
+message EnsureModMetadataRequest {
+  string server_id = 1;
+  string file_name = 2;
+  // Indexer the user picked from the ChooseProvider dialog. Empty means try both.
+  ModIndexer indexer = 3;
+}
+
+message EnsureModMetadataResponse {
+  // The mod row after the attempt. If adoption failed, mod_source stays MANUAL.
+  Mod mod = 1;
+  // True when the mod was matched against a known project on the chosen indexer
+  bool adopted = 2;
+  string message = 3;
+  // Provider that matched, when ambiguous (both indexers returned the same hash)
+  ModIndexer matched_indexer = 4;
+}
+
+// Toggle the per-mod update ignore flag
+message DismissModUpdateRequest {
+  string server_id = 1;
+  string file_name = 2;
+  bool restore = 3; // true re-enables the update advertisement
+}
+
+message DismissModUpdateResponse {
+  Mod mod = 1;
 }
