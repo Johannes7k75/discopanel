@@ -140,6 +140,21 @@ func (p *Provisioner) download(ctx context.Context, rawURL, dest string, sum *ch
 	})
 }
 
+// DownloadMod streams a mod jar into dest, optionally verifying a hash.
+// label is used for progress reporting and log lines; the URL is the
+// direct CDN or api URL the indexer handed us. Empty sum means "trust
+// the bytes"; the metadata file written next to the jar carries the
+// expected hash for the next check.
+func (p *Provisioner) DownloadMod(ctx context.Context, rawURL, dest, hash, algo, label string) error {
+	var sum *checksum
+	if hash != "" && algo != "" {
+		sum = &checksum{algo: algo, value: hash}
+	}
+	return p.download(ctx, rawURL, dest, sum, nil, func(done, total int64) {
+		p.log.Debug("[mod-download] %s: %d/%d", label, done, total)
+	})
+}
+
 // Fetches url into dest atomically, verifying checksum
 func (p *Provisioner) downloadOnce(ctx context.Context, rawURL, dest string, sum *checksum, headers map[string]string, report func(done, total int64)) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
