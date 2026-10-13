@@ -17,6 +17,7 @@
 		DialogHeader,
 		DialogTitle
 	} from '$lib/components/ui/dialog';
+	import { Popover, PopoverContent, PopoverTrigger } from '$lib/components/ui/popover';
 	import {
 		Loader2,
 		Search,
@@ -26,7 +27,10 @@
 		Check,
 		Plus,
 		AlertTriangle,
-		Trash2
+		Trash2,
+		RefreshCw,
+		ChevronDown,
+		Minimize2
 	} from '@lucide/svelte';
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { notify } from '$lib/stores/activity.svelte';
@@ -111,6 +115,17 @@
 
 	let installedProjectIds = $derived(
 		new Set(installedMods.map((m) => m.sourceProjectId).filter((s): s is string => !!s))
+	);
+	// Map of installed project id -> the current source version id, so
+	// we can tell the user "you have v1 installed, this row offers v2"
+	// in the search results. Mods without a tracked project (manual
+	// uploads) won't appear here.
+	let installedVersionByProject = $derived(
+		new Map(
+			installedMods
+				.filter((m) => !!m.sourceProjectId)
+				.map((m) => [m.sourceProjectId as string, m.sourceVersionId || ''])
+		)
 	);
 	let serverLoaderName = $derived(loaderNameForServer(server.modLoader));
 
@@ -323,28 +338,66 @@
 		);
 	}
 
+	// When the user clicks "Minimize" the dialog body stays mounted but
+	// the bulk-install UI collapses into a floating toast. The user can
+	// keep browsing the rest of the panel while downloads run in the
+	// background. Click the toast to bring the full view back.
+	let minimized = $state(false);
+	let failedInstalls = $state<string[]>([]);
+	let inFlight = $state<string[]>([]);
+
+	async function installOne(m: QueuedMod): Promise<boolean> {
+		inFlight = [...inFlight, m.projectId];
+		try {
+			await rpcClient.mod.installModFromIndexer({
+				serverId: server.id,
+				indexer: m.indexer,
+				projectId: m.projectId,
+				versionId: m.versionId
+			});
+			return true;
+		} catch (err) {
+			console.error(err);
+			return false;
+		} finally {
+			inFlight = inFlight.filter((id) => id !== m.projectId);
+		}
+	}
+
 	async function installAll() {
 		if (queue.length === 0) return;
 		installing = true;
 		installDone = 0;
-		for (const m of queue) {
-			installCurrent = m.title;
-			try {
-				await rpcClient.mod.installModFromIndexer({
-					serverId: server.id,
-					indexer: m.indexer,
-					projectId: m.projectId,
-					versionId: m.versionId
-				});
-			} catch (err) {
-				notify.error(`Failed to install ${m.title}`);
-				console.error(err);
+		failedInstalls = [];
+		inFlight = [];
+		// Bounded worker pool so we don't slam the indexer. Four is
+		// well within CurseForge / Modrinth per-second rate limits.
+		const concurrency = 4;
+		let cursor = 0;
+		const next = async (): Promise<void> => {
+			while (cursor < queue.length) {
+				const i = cursor++;
+				const m = queue[i];
+				installCurrent = m.title;
+				const ok = await installOne(m);
+				if (ok) installDone++;
+				else failedInstalls = [...failedInstalls, m.title];
 			}
-			installDone++;
-		}
+		};
+		await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => next()));
 		installing = false;
-		notify.success(`Installed ${installDone} of ${queue.length} mods`);
+		installCurrent = '';
+		if (failedInstalls.length === 0) {
+			notify.success(`Installed ${installDone} of ${queue.length} mods`);
+		} else {
+			notify.warning(
+				`Installed ${installDone}, ${failedInstalls.length} failed: ${failedInstalls.join(', ')}`
+			);
+		}
 		onInstalled?.();
+		if (minimized) {
+			minimized = false;
+		}
 		onClose();
 	}
 
@@ -371,8 +424,30 @@
 		</DialogHeader>
 
 		<div
-		class="grid h-[78vh] grid-cols-1 gap-4 overflow-hidden lg:grid-cols-[1fr_340px]"
+		class="grid grid-cols-1 gap-4 overflow-hidden transition-all duration-200 {minimized
+			? 'h-12'
+			: 'h-[78vh] lg:grid-cols-[1fr_340px]'}"
 	>
+		{#if minimized}
+			<div class="flex items-center justify-between gap-3 px-1">
+					<div class="flex min-w-0 items-center gap-2">
+						<Loader2 class="size-4 shrink-0 animate-spin text-status-busy" />
+						<p class="truncate text-sm">
+							Installing in background — {installDone}/{queue.length}
+							{#if installCurrent}· {installCurrent}{/if}
+						</p>
+					</div>
+					<Button
+						variant="outline"
+						size="sm"
+						onclick={() => (minimized = false)}
+					>
+						Restore
+					</Button>
+				</div>
+			{:else}
+			<!-- Browse pane -->
+			<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
 			<!-- Browse pane -->
 			<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
 				<div class="flex gap-1.5">
@@ -456,9 +531,13 @@
 							{#each results as r (r.projectId)}
 								{@const queued = inQueue(r.projectId)}
 								{@const loadingThis = loadingVersionFor === r.projectId}
+								{@const installedVersion = installedVersionByProject.get(r.projectId)}
+								{@const alreadyInstalled = installedVersion !== undefined}
 								<div
 									class="flex items-start gap-3 rounded-md border p-2 transition-colors hover:bg-accent/40 {queued
 										? 'border-primary/40 bg-primary/5'
+										: ''} {alreadyInstalled
+										? 'border-dashed bg-muted/20 opacity-60'
 										: ''}"
 								>
 									{#if r.iconUrl}
@@ -475,7 +554,7 @@
 										</div>
 									{/if}
 									<div class="min-w-0 flex-1">
-										<div class="flex items-center gap-1.5">
+										<div class="flex flex-wrap items-center gap-1.5">
 											<h4 class="truncate text-sm font-medium">{r.title}</h4>
 											{#if r.pageUrl}
 												<a
@@ -486,6 +565,9 @@
 												>
 													<ExternalLink class="size-3.5" />
 												</a>
+											{/if}
+											{#if alreadyInstalled}
+												<Badge variant="secondary" class="text-[10px]">installed</Badge>
 											{/if}
 										</div>
 										<p class="line-clamp-2 text-xs text-muted-foreground">
@@ -503,7 +585,7 @@
 									</div>
 									<Button
 										size="sm"
-										variant={queued ? 'outline' : 'default'}
+										variant={queued ? 'outline' : alreadyInstalled ? 'outline' : 'default'}
 										disabled={loadingThis}
 										onclick={() => addToQueue(r)}
 									>
@@ -512,6 +594,9 @@
 										{:else if queued}
 											<Check class="size-4" />
 											Added
+										{:else if alreadyInstalled}
+											<RefreshCw class="size-4" />
+											Re-add
 										{:else}
 											<Plus class="size-4" />
 											Add
@@ -633,18 +718,53 @@
 												</Select>
 											{/if}
 											{#if missing.length > 0}
-												<div
-													class="mt-1.5 flex items-start gap-1.5 rounded border border-status-busy/30 bg-status-busy/5 px-2 py-1 text-[11px] text-status-busy"
-												>
-													<AlertTriangle class="mt-0.5 size-3 shrink-0" />
-													<div>
-														<p class="font-medium">
-															{missing.length}
-															{missing.length === 1 ? ' dep' : ' deps'} need
-															to be installed manually
+												<Popover>
+													<PopoverTrigger>
+														<button
+															type="button"
+															class="mt-1.5 inline-flex items-center gap-1 rounded border border-status-busy/30 bg-status-busy/5 px-2 py-0.5 text-[11px] text-status-busy hover:bg-status-busy/10"
+															title="Click to see which dependencies are missing"
+														>
+															<AlertTriangle class="size-3" />
+															<span
+																>{missing.length}
+																{missing.length === 1 ? ' dep' : ' deps'} missing</span
+															>
+															<ChevronDown class="size-3" />
+														</button>
+													</PopoverTrigger>
+													<PopoverContent class="w-72 p-2" align="start">
+														<p
+															class="px-2 py-1.5 text-[11px] text-muted-foreground"
+														>
+															Required dependencies this mod declares that are not
+															in your install list or already installed. Add them
+															from the search above.
 														</p>
-													</div>
-												</div>
+														<ul class="space-y-0.5">
+															{#each missing as depId (depId)}
+																<li>
+																	<button
+																		type="button"
+																		class="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-xs hover:bg-accent/40"
+																		onclick={() => {
+																			query = depId;
+																			page = 1;
+																			runSearch();
+																		}}
+																		title="Search for this project"
+																	>
+																		<Search class="size-3 shrink-0 text-muted-foreground" />
+																		<span
+																			class="truncate font-mono text-[11px]"
+																		>{depId}</span
+																		>
+																	</button>
+																</li>
+															{/each}
+														</ul>
+													</PopoverContent>
+												</Popover>
 											{/if}
 										</div>
 										<Button
@@ -673,21 +793,65 @@
 							and not yet installed.
 						</p>
 					{/if}
-					<Button
-						class="w-full"
-						disabled={queue.length === 0 || installing}
-						onclick={installAll}
-					>
-						{#if installing}
-							<Loader2 class="size-4 animate-spin" />
-							Installing {installDone}/{queue.length} — {installCurrent}
-						{:else}
-							<Download class="size-4" />
-							Review and Install ({queue.length})
+					<div class="flex gap-2">
+						<Button
+							class="flex-1"
+							disabled={queue.length === 0 || installing}
+							onclick={installAll}
+						>
+							{#if installing}
+								<Loader2 class="size-4 animate-spin" />
+								Installing {installDone}/{queue.length}
+								{#if installCurrent}— {installCurrent}{/if}
+							{:else}
+								<Download class="size-4" />
+								Review and Install ({queue.length})
+							{/if}
+						</Button>
+						{#if installing && !minimized}
+							<Button
+								variant="outline"
+								size="icon"
+								title="Minimize — runs in the background, click the toast to bring this back"
+								onclick={() => (minimized = true)}
+							>
+								<Minimize2 class="size-4" />
+							</Button>
 						{/if}
-					</Button>
+					</div>
 				</div>
 			</div>
 		</div>
+			{/if}
+	</div>
 	</DialogContent>
 </Dialog>
+
+{#if minimized}
+	<button
+		type="button"
+		class="fixed bottom-4 right-4 z-50 flex items-center gap-3 rounded-lg border bg-card px-3 py-2 shadow-lg transition-colors hover:bg-accent/40"
+		onclick={() => (minimized = false)}
+		title="Click to bring the install dialog back"
+	>
+		<Loader2 class="size-4 shrink-0 animate-spin text-status-busy" />
+		<div class="text-left">
+			<p class="text-sm font-medium">
+				Installing {installDone}/{queue.length}
+			</p>
+			<p class="text-[11px] text-muted-foreground">
+				{#if installCurrent}
+					Now: {installCurrent}
+				{:else}
+					&nbsp;
+				{/if}
+			</p>
+		</div>
+		<div class="ml-2 h-1.5 w-24 overflow-hidden rounded-full bg-muted">
+			<div
+				class="h-full bg-status-busy transition-all"
+				style="width: {queue.length > 0 ? (installDone / queue.length) * 100 : 0}%"
+			></div>
+		</div>
+	</button>
+{/if}

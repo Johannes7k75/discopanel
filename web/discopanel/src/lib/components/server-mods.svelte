@@ -79,6 +79,8 @@
 			uploading = false;
 			filterText = '';
 			hasLoaded = false;
+			updateCount = 0;
+			updateOnly = false;
 		}
 	});
 
@@ -103,11 +105,20 @@
 		}
 	}
 
+	// Total mod updates the last CheckModUpdates found. Drives the
+	// sticky banner above the list so the user has a persistent
+	// indicator even when scrolled past the rows.
+	let updateCount = $state(0);
+	let updateCheckAt = $state(0);
+	let updateOnly = $state(false);
+
 	async function checkForUpdates() {
 		if (checkingUpdates) return;
 		checkingUpdates = true;
 		try {
 			const resp = await rpcClient.mod.checkModUpdates({ serverId: server.id });
+			updateCount = resp.mods.length;
+			updateCheckAt = Date.now();
 			if (resp.mods.length === 0) {
 				notify.info('All mods are up to date');
 			} else {
@@ -124,6 +135,30 @@
 		}
 	}
 
+	async function applyAllUpdates() {
+		if (applyingUpdates) return;
+		const names = mods
+			.filter((m) => m.update && !m.update.ignored && m.update.latestVersionId !== m.sourceVersionId)
+			.map((m) => m.fileName);
+		if (names.length === 0) return;
+		applyingUpdates = true;
+		try {
+			const resp = await rpcClient.mod.applyModUpdates({ serverId: server.id, fileNames: names });
+			if (resp.failed.length > 0) {
+				notify.error(`Failed to update ${resp.failed.join(', ')}`);
+			} else {
+				notify.success(`Updated ${names.length} mods`);
+			}
+			updateCount = 0;
+			await loadMods();
+		} catch (err) {
+			notify.error('Bulk update failed');
+			console.error(err);
+		} finally {
+			applyingUpdates = false;
+		}
+	}
+
 	async function applyOneUpdate(fileName: string) {
 		applyingUpdates = true;
 		try {
@@ -136,6 +171,10 @@
 			} else {
 				notify.success(`Updated ${fileName}`);
 			}
+			// Recompute the cached count from the freshly loaded rows.
+			updateCount = mods.filter(
+				(m) => m.update && !m.update.ignored && m.update.latestVersionId !== m.sourceVersionId
+			).length;
 			await loadMods();
 		} catch (err) {
 			notify.error('Update failed');
@@ -152,6 +191,7 @@
 				fileName,
 				restore: false
 			});
+			updateCount = Math.max(0, updateCount - 1);
 			await loadMods();
 		} catch (err) {
 			notify.error('Could not dismiss update');
@@ -370,14 +410,25 @@
 	let enabledCount = $derived(mods.filter((m) => m.enabled).length);
 
 	let visibleMods = $derived.by(() => {
-		if (!filterText.trim()) return mods;
-		const q = filterText.trim().toLowerCase();
-		return mods.filter(
-			(m) =>
-				m.displayName.toLowerCase().includes(q) ||
-				m.fileName.toLowerCase().includes(q) ||
-				m.modId.toLowerCase().includes(q)
-		);
+		let list = mods;
+		if (updateOnly) {
+			list = list.filter(
+				(m) =>
+					!!m.update &&
+					!m.update.ignored &&
+					m.update.latestVersionId !== m.sourceVersionId
+			);
+		}
+		if (filterText.trim()) {
+			const q = filterText.trim().toLowerCase();
+			list = list.filter(
+				(m) =>
+					m.displayName.toLowerCase().includes(q) ||
+					m.fileName.toLowerCase().includes(q) ||
+					m.modId.toLowerCase().includes(q)
+			);
+		}
+		return list;
 	});
 </script>
 
@@ -406,6 +457,63 @@
 	{/if}
 
 	<section class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border bg-card">
+		{#if updateCount > 0}
+			<div
+				class="flex shrink-0 items-center justify-between gap-3 border-b border-status-busy/30 bg-status-busy/5 px-4 py-2 text-sm"
+			>
+				<div class="flex min-w-0 items-center gap-2">
+					<CircleArrowUp class="size-4 shrink-0 text-status-busy" />
+					<span class="truncate font-medium">
+						{updateCount}
+						{updateCount === 1 ? 'mod update' : 'mod updates'} available
+					</span>
+					{#if updateOnly}
+						<Badge variant="outline" class="text-[10px]">filtered</Badge>
+					{/if}
+				</div>
+				<div class="flex shrink-0 items-center gap-2">
+					{#if !updateOnly}
+						<Button
+							variant="ghost"
+							size="sm"
+							onclick={() => (updateOnly = true)}
+						>
+							Show only updates
+						</Button>
+					{:else}
+						<Button
+							variant="ghost"
+							size="sm"
+							onclick={() => (updateOnly = false)}
+						>
+							Show all
+						</Button>
+					{/if}
+					<Button
+						size="sm"
+						disabled={applyingUpdates}
+						onclick={applyAllUpdates}
+					>
+						{#if applyingUpdates}
+							<Loader2 class="size-3 animate-spin" />
+							Applying...
+						{:else}
+							<Download class="size-3" />
+							Update all
+						{/if}
+					</Button>
+					<Button
+						variant="ghost"
+						size="icon"
+						class="size-7"
+						title="Dismiss banner (per-row dismiss still works)"
+						onclick={() => (updateCount = 0)}
+					>
+						<X class="size-3.5" />
+					</Button>
+				</div>
+			</div>
+		{/if}
 		<header
 			class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-4 py-3"
 		>
