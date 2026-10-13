@@ -5,11 +5,31 @@
 	import { Switch } from '$lib/components/ui/switch';
 	import { Progress } from '$lib/components/ui/progress';
 	import { EmptyState, ConfirmDialog } from '$lib/components/app';
-	import { Loader2, Upload, Download, Trash2, Package, Search, X } from '@lucide/svelte';
+	import AddModDialog from '$lib/components/AddModDialog.svelte';
+	import ChooseProviderDialog from '$lib/components/ChooseProviderDialog.svelte';
+	import {
+		Loader2,
+		Upload,
+		Download,
+		Trash2,
+		Package,
+		Search,
+		X,
+		Plus,
+		RefreshCw,
+		CircleArrowUp,
+		HelpCircle,
+		ExternalLink
+	} from '@lucide/svelte';
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { modsDirectoryFor } from '$lib/stores/loaders';
 	import { notify } from '$lib/stores/activity.svelte';
-	import type { Server, Mod } from '$lib/proto/discopanel/v1/storage_pb';
+	import {
+		ModSource,
+		type Server,
+		type Mod
+	} from '$lib/proto/discopanel/v1/storage_pb';
+	import { ModIndexer } from '$lib/proto/discopanel/v1/mod_pb';
 	import { formatBytes } from '$lib/utils';
 	import { formatDate } from '$lib/utils/time';
 	import { uploadFile, cancelUpload, type UploadProgress } from '$lib/utils/chunked-upload';
@@ -32,6 +52,12 @@
 	let deleteOpen = $state(false);
 	let filterText = $state('');
 	let dragActive = $state(false);
+	let addDialogOpen = $state(false);
+	let checkingUpdates = $state(false);
+	let applyingUpdates = $state(false);
+	let chooseProviderOpen = $state(false);
+	let chooseProviderFile = $state<string | null>(null);
+	let chooseProviderAll = $state(false);
 
 	let hasLoaded = false;
 	let previousServerId = $state(server.id);
@@ -73,6 +99,118 @@
 		} finally {
 			loading = false;
 		}
+	}
+
+	async function checkForUpdates() {
+		if (checkingUpdates) return;
+		checkingUpdates = true;
+		try {
+			const resp = await rpcClient.mod.checkModUpdates({ serverId: server.id });
+			if (resp.mods.length === 0) {
+				notify.info('All mods are up to date');
+			} else {
+				notify.success(
+					`${resp.mods.length} ${resp.mods.length === 1 ? 'update' : 'updates'} available`
+				);
+			}
+			await loadMods();
+		} catch (err) {
+			notify.error('Update check failed');
+			console.error(err);
+		} finally {
+			checkingUpdates = false;
+		}
+	}
+
+	async function applyOneUpdate(fileName: string) {
+		applyingUpdates = true;
+		try {
+			const resp = await rpcClient.mod.applyModUpdates({
+				serverId: server.id,
+				fileNames: [fileName]
+			});
+			if (resp.failed.length > 0) {
+				notify.error(`Failed to update ${resp.failed.join(', ')}`);
+			} else {
+				notify.success(`Updated ${fileName}`);
+			}
+			await loadMods();
+		} catch (err) {
+			notify.error('Update failed');
+			console.error(err);
+		} finally {
+			applyingUpdates = false;
+		}
+	}
+
+	async function dismissOneUpdate(fileName: string) {
+		try {
+			await rpcClient.mod.dismissModUpdate({
+				serverId: server.id,
+				fileName,
+				restore: false
+			});
+			await loadMods();
+		} catch (err) {
+			notify.error('Could not dismiss update');
+			console.error(err);
+		}
+	}
+
+	function openChooseProvider(fileName: string | null) {
+		chooseProviderFile = fileName;
+		chooseProviderAll = fileName === null;
+		chooseProviderOpen = true;
+	}
+
+	function buildChooseProviderList(): Mod[] {
+		if (chooseProviderAll) {
+			return mods.filter((m) => m.modSource === ModSource.MANUAL);
+		}
+		if (!chooseProviderFile) return [];
+		return mods.filter((m) => m.fileName === chooseProviderFile);
+	}
+
+	async function setProviderForOne(fileName: string, indexer: number) {
+		try {
+			await rpcClient.mod.ensureModMetadata({
+				serverId: server.id,
+				fileName,
+				indexer
+			});
+			notify.success(`Marked ${fileName} as ${indexer === 1 ? 'Modrinth' : 'CurseForge'}`);
+			await loadMods();
+		} catch (err) {
+			notify.error('Could not set provider');
+			console.error(err);
+		}
+	}
+
+	function sourceLabel(source: ModSource): { text: string; tone: 'default' | 'secondary' | 'outline' } {
+		switch (source) {
+			case ModSource.MODRINTH:
+				return { text: 'Modrinth', tone: 'default' };
+			case ModSource.CURSEFORGE:
+				return { text: 'CurseForge', tone: 'default' };
+			case ModSource.MODPACK:
+				return { text: 'Modpack', tone: 'secondary' };
+			case ModSource.MANUAL:
+				return { text: 'Manual', tone: 'outline' };
+			default:
+				return { text: 'Unknown', tone: 'outline' };
+		}
+	}
+
+	function projectUrlFor(mod: Mod): string {
+		const id = mod.sourceProjectId;
+		if (!id) return '';
+		if (mod.modSource === ModSource.MODRINTH) {
+			return `https://modrinth.com/mod/${mod.sourceSlug || id}`;
+		}
+		if (mod.modSource === ModSource.CURSEFORGE) {
+			return `https://www.curseforge.com/minecraft/${mod.sourceSlug ? `mc-mods/${mod.sourceSlug}` : `mc-mods/${id}`}`;
+		}
+		return '';
 	}
 
 	async function uploadFiles(fileList: FileList | File[]) {
@@ -262,13 +400,27 @@
 				</p>
 			</div>
 			{#if canHaveMods()}
-				<div class="flex shrink-0 items-center gap-2">
+				<div class="flex shrink-0 flex-wrap items-center gap-2">
 					{#if mods.length > 0}
 						<span class="tabular text-xs text-muted-foreground">
 							{enabledCount}/{mods.length} enabled
 						</span>
 					{/if}
-					<Button onclick={() => fileInput?.click()} disabled={uploading} size="sm">
+					<Button
+						onclick={() => (addDialogOpen = true)}
+						disabled={uploading}
+						size="sm"
+						variant="default"
+					>
+						<Plus class="size-4" />
+						Add mod
+					</Button>
+					<Button
+						onclick={() => fileInput?.click()}
+						disabled={uploading}
+						size="sm"
+						variant="outline"
+					>
 						{#if uploading}
 							<Loader2 class="size-4 animate-spin" />
 						{:else}
@@ -276,6 +428,22 @@
 						{/if}
 						Upload
 					</Button>
+					{#if mods.length > 0}
+						<Button
+							onclick={checkForUpdates}
+							disabled={checkingUpdates || applyingUpdates}
+							size="sm"
+							variant="outline"
+							title="Query Modrinth and CurseForge for newer mod versions"
+						>
+							{#if checkingUpdates}
+								<Loader2 class="size-4 animate-spin" />
+							{:else}
+								<RefreshCw class="size-4" />
+							{/if}
+							Check for updates
+						</Button>
+					{/if}
 					<input
 						bind:this={fileInput}
 						type="file"
@@ -365,6 +533,10 @@
 				<div class="min-h-0 flex-1 overflow-y-auto">
 					<div class="divide-y">
 						{#each visibleMods as mod (mod.id)}
+							{@const src = sourceLabel(mod.modSource)}
+							{@const update = mod.update}
+							{@const hasUpdate = !!update && !update.ignored && update.latestVersionId !== mod.sourceVersionId}
+							{@const projUrl = projectUrlFor(mod)}
 							<div
 								class="group flex items-center gap-3 px-4 py-2.5 transition-colors hover:bg-accent/40 {mod.enabled
 									? ''
@@ -386,6 +558,23 @@
 										{#if !mod.enabled}
 											<Badge variant="outline" class="text-xs">Disabled</Badge>
 										{/if}
+										<Badge variant={src.tone} class="text-[10px]">{src.text}</Badge>
+										{#if hasUpdate && update}
+											<button
+												type="button"
+												class="inline-flex items-center gap-1 rounded-md border border-status-busy/40 bg-status-busy/5 px-2 py-0.5 text-[11px] text-status-busy hover:bg-status-busy/10 disabled:opacity-50"
+												onclick={() => applyOneUpdate(mod.fileName)}
+												disabled={applyingUpdates}
+												title="Update to {update.latestDisplayName || update.latestVersion}"
+											>
+												{#if applyingUpdates}
+													<Loader2 class="size-3 animate-spin" />
+												{:else}
+													<CircleArrowUp class="size-3" />
+												{/if}
+												<span>↑ {update.latestVersion || update.latestDisplayName}</span>
+											</button>
+										{/if}
 									</div>
 									<div
 										class="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-muted-foreground"
@@ -401,11 +590,63 @@
 											{mod.modId}{mod.version ? ` ${mod.version}` : ''}
 										</p>
 									{/if}
+									{#if mod.modSource === ModSource.MANUAL}
+										<div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+											<span class="text-muted-foreground">Identify as</span>
+											<button
+												type="button"
+												class="rounded border px-1.5 py-0.5 hover:bg-accent/40"
+												onclick={() => setProviderForOne(mod.fileName, 2)}
+												title="Mark this jar as a Modrinth project"
+											>
+												Modrinth
+											</button>
+											<button
+												type="button"
+												class="rounded border px-1.5 py-0.5 hover:bg-accent/40"
+												onclick={() => setProviderForOne(mod.fileName, 1)}
+												title="Mark this jar as a CurseForge project"
+											>
+												CurseForge
+											</button>
+											<button
+												type="button"
+												class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-accent/40"
+												onclick={() => openChooseProvider(mod.fileName)}
+												title="Run the full ChooseProvider dialog for this jar"
+											>
+												<HelpCircle class="size-3" />
+												Auto-detect...
+											</button>
+										</div>
+									{/if}
 								</div>
 
 								<div
 									class="flex shrink-0 items-center gap-1 opacity-60 transition-opacity group-hover:opacity-100"
 								>
+									{#if hasUpdate && update}
+										<Button
+											size="icon"
+											variant="ghost"
+											class="size-8"
+											onclick={() => dismissOneUpdate(mod.fileName)}
+											title="Ignore this update"
+										>
+											<X class="size-4" />
+										</Button>
+									{/if}
+									{#if projUrl}
+										<a
+											href={projUrl}
+											target="_blank"
+											rel="noopener noreferrer"
+											class="inline-flex size-8 items-center justify-center rounded-md hover:bg-accent/40"
+											title="Open project page"
+										>
+											<ExternalLink class="size-4 text-muted-foreground" />
+										</a>
+									{/if}
 									<Button
 										size="icon"
 										variant="ghost"
@@ -441,4 +682,19 @@
 	confirmLabel="Delete"
 	destructive
 	onConfirm={confirmDelete}
+/>
+
+<AddModDialog
+	open={addDialogOpen}
+	{server}
+	onClose={() => (addDialogOpen = false)}
+	onInstalled={() => loadMods()}
+/>
+
+<ChooseProviderDialog
+	open={chooseProviderOpen}
+	{server}
+	mods={buildChooseProviderList()}
+	onClose={() => (chooseProviderOpen = false)}
+	onAdopted={() => loadMods()}
 />
