@@ -257,6 +257,14 @@ func parseModMetadata(f *os.File, slug string) (*ModMetadata, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
+	// Map the platform the .pw.toml lives under to the proto enum so the
+	// service can populate ModSource without a separate lookup.
+	switch m.Platform {
+	case "modrinth":
+		m.Source = v1.ModSource_MOD_SOURCE_MODRINTH
+	case "curseforge":
+		m.Source = v1.ModSource_MOD_SOURCE_CURSEFORGE
+	}
 	return m, nil
 }
 
