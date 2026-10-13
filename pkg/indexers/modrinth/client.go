@@ -218,6 +218,12 @@ func (c *Client) GetModpack(ctx context.Context, modpackID string) (*ProjectDeta
 	return &project, nil
 }
 
+// GetProject is an alias for GetModpack; the underlying /project/{id} endpoint is shared
+// between modpacks and mods, so the legacy name is preserved for callers.
+func (c *Client) GetProject(ctx context.Context, projectID string) (*ProjectDetails, error) {
+	return c.GetModpack(ctx, projectID)
+}
+
 // Retrieves project versions, filtered by loader and game version
 func (c *Client) GetProjectVersionsFiltered(ctx context.Context, projectID string, loaders []string, gameVersions []string) ([]Version, error) {
 	params := url.Values{}
