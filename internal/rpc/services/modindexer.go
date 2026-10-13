@@ -97,6 +97,31 @@ func (s *ModService) GetModVersions(ctx context.Context, req *connect.Request[v1
 	return connect.NewResponse(&v1.GetModVersionsResponse{Versions: out}), nil
 }
 
+// GetProject resolves a single platform-native project id (CurseForge
+// modId / Modrinth project id) to its display info. The dependency
+// popover uses this so a raw 'eXts2L7r' becomes a name the user can
+// read and search for.
+func (s *ModService) GetProject(ctx context.Context, req *connect.Request[v1.GetProjectRequest]) (*connect.Response[v1.GetProjectResponse], error) {
+	msg := req.Msg
+	idx, err := s.resolveModIndexer(ctx, msg.Indexer)
+	if err != nil {
+		return nil, err
+	}
+	if msg.ProjectId == "" {
+		return connect.NewResponse(&v1.GetProjectResponse{}), nil
+	}
+	project, err := idx.GetMod(ctx, msg.ProjectId)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, err)
+	}
+	if project == nil {
+		return connect.NewResponse(&v1.GetProjectResponse{}), nil
+	}
+	return connect.NewResponse(&v1.GetProjectResponse{
+		Project: modSearchResultToProto(msg.Indexer, project),
+	}), nil
+}
+
 var errMissingProjectId = &indexerError{msg: "project_id is required"}
 
 // InstallModFromIndexer downloads a known project + version and installs
