@@ -355,7 +355,9 @@
 		if (!o) onClose();
 	}}
 >
-	<DialogContent class="max-h-[90vh] max-w-6xl overflow-hidden">
+	<DialogContent
+		class="max-h-[90vh] w-full max-w-[min(1500px,calc(100vw-2rem))] overflow-hidden"
+	>
 		<DialogHeader>
 			<DialogTitle>Add mods</DialogTitle>
 			<DialogDescription>
@@ -364,7 +366,9 @@
 			</DialogDescription>
 		</DialogHeader>
 
-		<div class="grid h-[70vh] grid-cols-1 gap-4 overflow-hidden lg:grid-cols-[1fr_380px]">
+		<div
+		class="grid h-[78vh] grid-cols-1 gap-4 overflow-hidden lg:grid-cols-[1fr_340px]"
+	>
 			<!-- Browse pane -->
 			<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
 				<div class="flex gap-1.5">
