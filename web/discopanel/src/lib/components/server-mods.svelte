@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { Tween } from 'svelte/motion';
 	import { Button } from '$lib/components/ui/button';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
@@ -111,6 +112,13 @@
 	// indicator even when scrolled past the rows.
 	let updateCount = $state(0);
 	let updateCheckAt = $state(0);
+	// Smoothly count down as mods get updated. The tween reads the
+	// current value off the store / page state, so applying one
+	// update animates the badge from e.g. 5 to 4 instead of jumping.
+	const tweenedUpdateCount = new Tween(0, { duration: 350 });
+	$effect(() => {
+		tweenedUpdateCount.set(updateCount);
+	});
 	let updateOnly = $state(false);
 
 	async function checkForUpdates() {
@@ -465,7 +473,9 @@
 				<div class="flex min-w-0 items-center gap-2">
 					<CircleArrowUp class="size-4 shrink-0 text-status-busy" />
 					<span class="truncate font-medium">
-						{updateCount}
+						<span class="tabular-nums">
+							{Math.round(tweenedUpdateCount.current)}
+						</span>
 						{updateCount === 1 ? 'mod update' : 'mod updates'} available
 					</span>
 					{#if updateOnly}
@@ -567,6 +577,7 @@
 								<Loader2 class="size-4 animate-spin" />
 							{:else}
 								<RefreshCw class="size-4" />
+								<CircleArrowUp class="size-3.5 text-amber-500 dark:text-amber-400" />
 							{/if}
 							Check for updates
 						</Button>
@@ -699,9 +710,10 @@
 										{/if}
 										<Badge data-src="" variant={src.tone} class="text-[10px]">{src.text}</Badge>
 										{#if hasUpdate && update}
-											<button
-												type="button"
-												class="inline-flex items-center gap-1 rounded-md border border-status-busy/40 bg-status-busy/5 px-2 py-0.5 text-[11px] text-status-busy hover:bg-status-busy/10 disabled:opacity-50"
+											<Button
+												size="sm"
+												variant="default"
+												class="h-6 gap-1 bg-purple-600 px-2 text-[11px] text-white hover:bg-purple-700 dark:bg-purple-500 dark:hover:bg-purple-600"
 												onclick={() => applyOneUpdate(mod.fileName)}
 												disabled={applyingUpdates}
 												title="Update to {update.latestDisplayName || update.latestVersion}"
@@ -711,8 +723,13 @@
 												{:else}
 													<CircleArrowUp class="size-3" />
 												{/if}
-												<span>↑ {update.latestVersion || update.latestDisplayName}</span>
-											</button>
+												<span>Update mod</span>
+												{#if update.latestVersion || update.latestDisplayName}
+													<span class="opacity-70">
+														→ {update.latestVersion || update.latestDisplayName}
+													</span>
+												{/if}
+											</Button>
 										{/if}
 									</div>
 									<div
