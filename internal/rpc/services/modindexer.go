@@ -590,6 +590,82 @@ func (s *ModService) DismissModUpdate(ctx context.Context, req *connect.Request[
 	return connect.NewResponse(&v1.DismissModUpdateResponse{Mod: mod}), nil
 }
 
+// ChangeModVersion swaps a mod on disk for a different version of the
+// same project. The file name stays the same so the rest of the
+// server (proxy, agent, dashboards) keeps working.
+func (s *ModService) ChangeModVersion(ctx context.Context, req *connect.Request[v1.ChangeModVersionRequest]) (*connect.Response[v1.ChangeModVersionResponse], error) {
+	msg := req.Msg
+	if msg.FileName == "" || msg.ProjectId == "" || msg.VersionId == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, &indexerError{msg: "file_name, project_id and version_id are required"})
+	}
+	server, err := getServer(ctx, s.store, msg.ServerId)
+	if err != nil {
+		return nil, err
+	}
+	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
+	if modsDir == "" {
+		return nil, connect.NewError(connect.CodeInvalidArgument, &indexerError{msg: "server has no mods directory"})
+	}
+	idx, err := s.resolveModIndexer(ctx, msg.Indexer)
+	if err != nil {
+		return nil, err
+	}
+	// Look up the version on the indexer so we can download the right jar.
+	versions, err := idx.GetModVersions(ctx, msg.ProjectId, "", "")
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, err)
+	}
+	var match *indexers.ModVersion
+	for i := range versions {
+		if versions[i].VersionID == msg.VersionId {
+			match = &versions[i]
+			break
+		}
+	}
+	if match == nil {
+		return nil, connect.NewError(connect.CodeNotFound, &indexerError{msg: "version not found"})
+	}
+	if match.DownloadURL == "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, &indexerError{msg: "selected version has no download url"})
+	}
+	stage, err := os.MkdirTemp(s.config.Storage.TempDir, "mod-version-")
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	defer os.RemoveAll(stage)
+	dest := stage + "/" + msg.FileName
+	if err := s.prov.DownloadMod(ctx, match.DownloadURL, dest, match.Hash, match.HashAlgo, msg.FileName); err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, err)
+	}
+	origin := ModOrigin{
+		Source:     sourceForPlatform(indexers.ModIndexerName(msg.Indexer)),
+		Platform:   indexers.ModIndexerName(msg.Indexer),
+		ProjectID:  msg.ProjectId,
+		VersionID:  match.VersionID,
+		Hash:       match.Hash,
+		HashAlgo:   match.HashAlgo,
+		URL:        match.DownloadURL,
+		MCVersions: match.GameVersions,
+		Loaders:    match.Loaders,
+	}
+	mod, _, err := s.placeModWithOrigin(ctx, server, dest, msg.FileName, false, origin, metrics.Attrs{
+		"file":   msg.FileName,
+		"from":   "version-change",
+		"to":     match.VersionNum,
+		"source": origin.Source.String(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_UPDATED,
+		metrics.Attrs{"file": msg.FileName, "to": match.VersionNum, "kind": "manual"},
+		"changed %s to %s", msg.FileName, match.VersionNum)
+	return connect.NewResponse(&v1.ChangeModVersionResponse{
+		Mod:     mod,
+		Message: "Switched to " + match.VersionNum,
+	}), nil
+}
+
 // modSearchResultToProto converts the indexer shape to the wire message.
 func modSearchResultToProto(idx v1.ModIndexer, r *indexers.ModSearchResult) *v1.ModSearchResult {
 	if r == nil {
