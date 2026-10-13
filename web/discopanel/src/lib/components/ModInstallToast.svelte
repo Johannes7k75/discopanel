@@ -1,8 +1,16 @@
 <script lang="ts">
-	import { Loader2, CheckCircle2, XCircle, X, ChevronUp } from '@lucide/svelte';
+	import { Loader2, CheckCircle2, XCircle, X, ChevronUp, Maximize2 } from '@lucide/svelte';
 	import { Button } from '$lib/components/ui/button';
 	import { modInstall } from '$lib/stores/mod-install.svelte';
 
+	interface Props {
+		// Called when the user clicks the Expand button on the toast.
+		// The parent typically uses this to re-open the AddModDialog
+		// with the current install state still visible.
+		onExpand?: () => void;
+	}
+
+	let { onExpand }: Props = $props();
 	let expanded = $state(false);
 
 	function dismiss() {
@@ -43,6 +51,17 @@
 					></div>
 				</div>
 			</div>
+			{#if onExpand && modInstall.total > 0}
+				<Button
+					size="icon"
+					variant="ghost"
+					class="size-6 shrink-0"
+					title="Open the install dialog"
+					onclick={onExpand}
+				>
+					<Maximize2 class="size-3.5" />
+				</Button>
+			{/if}
 			<Button
 				size="icon"
 				variant="ghost"
