@@ -114,6 +114,14 @@ service ModService {
       object_id_field: "server_id"
     };
   }
+  // Swap a mod on disk for a different version of the same project
+  rpc ChangeModVersion(ChangeModVersionRequest) returns (ChangeModVersionResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_UPDATE
+      object_id_field: "server_id"
+    };
+  }
 }
 
 // Which indexer backs a mod lookup
@@ -352,4 +360,23 @@ message DismissModUpdateRequest {
 
 message DismissModUpdateResponse {
   Mod mod = 1;
+}
+
+// Swap the on-disk jar for a different version of the same project.
+// Used by the version picker on each mod row.
+message ChangeModVersionRequest {
+  string server_id = 1;
+  // Current jar on disk (the one to replace)
+  string file_name = 2;
+  // Platform backing the project
+  ModIndexer indexer = 3;
+  // Platform-native project id (CurseForge modId or Modrinth project id)
+  string project_id = 4;
+  // Platform-native version id (CurseForge fileId or Modrinth versionId)
+  string version_id = 5;
+}
+
+message ChangeModVersionResponse {
+  Mod mod = 1;
+  string message = 2;
 }
