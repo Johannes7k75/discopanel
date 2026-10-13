@@ -508,9 +508,18 @@ func (s *ModService) placeModWithOrigin(ctx context.Context, server *v1.Server, 
 	// truth (in particular SourceSlug).
 	adoptFromMetadata(server, name, mod)
 	if enabled {
-		// Fresh enabled jar clears any stored toggle for the name
+		// Fresh enabled jar clears any stored toggle for the name. We
+		// then immediately re-insert the row with the full source info
+		// so the next ListMods / CheckModUpdates sees it. Without the
+		// re-insert the install appears to have lost its source.
 		if err := s.store.DeleteMod(ctx, mod.Id); err != nil {
 			s.log.Error("Failed to clear mod row: %v", err)
+		}
+		if mod.ModSource != v1.ModSource_MOD_SOURCE_UNSPECIFIED &&
+			mod.ModSource != v1.ModSource_MOD_SOURCE_MANUAL {
+			if err := s.store.SaveModChoice(ctx, mod); err != nil {
+				s.log.Warn("Failed to persist mod source for %s: %v", name, err)
+			}
 		}
 	}
 	return mod, superseded, nil

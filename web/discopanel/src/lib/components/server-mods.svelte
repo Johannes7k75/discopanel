@@ -187,6 +187,7 @@
 	}
 
 	function sourceLabel(source: ModSource): { text: string; tone: 'default' | 'secondary' | 'outline' } {
+	    console.log(source)
 		switch (source) {
 			case ModSource.MODRINTH:
 				return { text: 'Modrinth', tone: 'default' };
@@ -558,7 +559,7 @@
 										{#if !mod.enabled}
 											<Badge variant="outline" class="text-xs">Disabled</Badge>
 										{/if}
-										<Badge variant={src.tone} class="text-[10px]">{src.text}</Badge>
+										<Badge data-src="" variant={src.tone} class="text-[10px]">{src.text}</Badge>
 										{#if hasUpdate && update}
 											<button
 												type="button"
@@ -687,6 +688,7 @@
 <AddModDialog
 	open={addDialogOpen}
 	{server}
+	installedMods={mods}
 	onClose={() => (addDialogOpen = false)}
 	onInstalled={() => loadMods()}
 />
