@@ -8,6 +8,7 @@
 	import AddModDialog from '$lib/components/AddModDialog.svelte';
 	import ChooseProviderDialog from '$lib/components/ChooseProviderDialog.svelte';
 	import ChangeVersionDialog from '$lib/components/ChangeVersionDialog.svelte';
+	import ModInstallToast from '$lib/components/ModInstallToast.svelte';
 	import {
 		Loader2,
 		Upload,
@@ -845,3 +846,5 @@
 	onClose={() => (changeVersionMod = null)}
 	onChanged={() => loadMods()}
 />
+
+<ModInstallToast />
