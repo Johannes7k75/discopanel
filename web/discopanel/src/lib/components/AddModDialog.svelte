@@ -377,8 +377,9 @@
 		const toFetch: string[] = [];
 		for (const id of ids) {
 			if (depProjects[id] !== undefined) continue;
-			if (queue.some((q) => q.projectId === id)) continue;
-			if (installedProjectIds.has(id)) continue;
+			// Always resolve, even when the dep is already in the queue
+			// or installed. The cache lookup above is enough; we just
+			// want the human-readable name everywhere the id shows up.
 			toFetch.push(id);
 		}
 		if (toFetch.length === 0) return;
