@@ -179,9 +179,11 @@ func (s *ModService) ListMods(ctx context.Context, req *connect.Request[v1.ListM
 	listed := make(map[string]bool, len(mods))
 	for _, m := range mods {
 		listed[m.FileName] = true
+		adoptFromMetadata(server, m.FileName, m)
 	}
 	for _, m := range scanModDir(msg.ServerId, modsDir+"_disabled", server.ModLoader, false) {
 		if !listed[m.FileName] {
+			adoptFromMetadata(server, m.FileName, m)
 			mods = append(mods, m)
 		}
 	}
@@ -374,16 +376,30 @@ func (s *ModService) ImportUploadedMod(ctx context.Context, req *connect.Request
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("upload session not found or not completed"))
 	}
 
+	// Fingerprint the jar before we move it so we can try to adopt a known
+	// project (Prism's EnsureMetadataTask silent path). On hit, the mod
+	// joins the standard update check on next refresh.
+	origin, _ := s.fingerprintAndAdopt(ctx, server, tempPath, originalFilename)
+
 	// Upload wins over enabled jars declaring the same mod id
-	mod, superseded, err := s.placeMod(ctx, server, tempPath, originalFilename, true, metrics.Attrs{"file": originalFilename})
+	mod, superseded, err := s.placeModWithOrigin(ctx, server, tempPath, originalFilename, true, origin, metrics.Attrs{"file": originalFilename, "source": origin.Source.String()})
 	if err != nil {
 		return nil, err
 	}
+	if origin.Source == v1.ModSource_MOD_SOURCE_CURSEFORGE || origin.Source == v1.ModSource_MOD_SOURCE_MODRINTH {
+		s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_METADATA_ADOPTED,
+			metrics.Attrs{"file": originalFilename, "source": origin.Source.String()},
+			"identified %s as %s project %s", originalFilename, origin.Source.String(), origin.ProjectID)
+	}
 	s.uploadManager.CleanupSession(msg.UploadSessionId)
 
+	msg2 := "Mod uploaded successfully"
+	if origin.Source == v1.ModSource_MOD_SOURCE_CURSEFORGE || origin.Source == v1.ModSource_MOD_SOURCE_MODRINTH {
+		msg2 = "Mod uploaded and identified as " + origin.Platform + " project " + origin.ProjectID
+	}
 	return connect.NewResponse(&v1.ImportUploadedModResponse{
 		Mod:        mod,
-		Message:    "Mod uploaded successfully",
+		Message:    msg2,
 		Superseded: superseded,
 	}), nil
 }
@@ -423,6 +439,13 @@ func (s *ModService) InstallMod(ctx context.Context, req *connect.Request[v1.Ins
 
 // Places a jar in the mods dir with full bookkeeping
 func (s *ModService) placeMod(ctx context.Context, server *v1.Server, srcPath, name string, keptWins bool, attrs metrics.Attrs) (*v1.Mod, []string, error) {
+	return s.placeModWithOrigin(ctx, server, srcPath, name, keptWins, ModOrigin{}, attrs)
+}
+
+// placeModWithOrigin places a jar and records its source-tracking info.
+// origin is the empty struct for manual uploads; the caller fills in
+// project / version / hash / url for indexer-sourced installs.
+func (s *ModService) placeModWithOrigin(ctx context.Context, server *v1.Server, srcPath, name string, keptWins bool, origin ModOrigin, attrs metrics.Attrs) (*v1.Mod, []string, error) {
 	if !minecraft.IsValidModFile(name, server.ModLoader) {
 		return nil, nil, connect.NewError(connect.CodeInvalidArgument, errors.New("invalid file type for this mod loader"))
 	}
@@ -447,6 +470,21 @@ func (s *ModService) placeMod(ctx context.Context, server *v1.Server, srcPath, n
 		s.log.Error("Failed to remove disabled copy of %s: %v", name, err)
 		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("mod installed but its disabled copy could not be removed"))
 	}
+
+	// Persist the indexer metadata next to the jar before recording the
+	// activity, so a partial write here never leaves a tombstone.
+	s.writeMetadata(server, name, origin)
+
+	// When the caller did not supply a hash (e.g. a manual upload that
+	// adoption already fingerprinted, or the InstallMod path), compute
+	// one now so update checks can diff without re-downloading.
+	if origin.Hash == "" {
+		if sha1, err := utils.SHA1File(modPath); err == nil {
+			origin.Hash = sha1
+			origin.HashAlgo = "sha1"
+		}
+	}
+
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_INSTALL, attrs, "installed mod %s", name)
 
 	superseded, err := s.disableSupersededMods(ctx, server, modsDir, name, keptWins)
@@ -465,6 +503,10 @@ func (s *ModService) placeMod(ctx context.Context, server *v1.Server, srcPath, n
 		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("failed to get mod info"))
 	}
 	mod := modFromFile(server.Id, dir, name, enabled, info)
+	applyOriginToMod(mod, origin)
+	// Re-fetch metadata from the .pw.toml so the row reflects the on-disk
+	// truth (in particular SourceSlug).
+	adoptFromMetadata(server, name, mod)
 	if enabled {
 		// Fresh enabled jar clears any stored toggle for the name
 		if err := s.store.DeleteMod(ctx, mod.Id); err != nil {
@@ -604,6 +646,8 @@ func (s *ModService) DeleteMod(ctx context.Context, req *connect.Request[v1.Dele
 	if err := s.store.DeleteMod(ctx, msg.ModId); err != nil {
 		s.log.Error("Failed to delete mod row: %v", err)
 	}
+	// The .pw.toml next to the jar goes with it
+	s.removeMetadata(server, deletedName)
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_DELETE, metrics.Attrs{"file": deletedName}, "deleted mod %s", deletedName)
 
 	return connect.NewResponse(&v1.DeleteModResponse{

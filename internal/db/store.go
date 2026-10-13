@@ -926,7 +926,10 @@ func (s *Store) GetServerActions(ctx context.Context, serverID string, afterID u
 	return actions, err
 }
 
-// Upserts the row holding one user mod toggle, false included
+// Upserts the row holding one user mod toggle, false included.
+// Source-tracking columns are written on insert and refreshed on update
+// when the caller supplies them, so the indexer metadata moves with the
+// file across reinstalls and version bumps.
 func (s *Store) SaveModChoice(ctx context.Context, mod *v1.Mod) error {
 	now := time.Now()
 	uploaded := now
@@ -934,8 +937,15 @@ func (s *Store) SaveModChoice(ctx context.Context, mod *v1.Mod) error {
 		uploaded = mod.UploadedAt.AsTime()
 	}
 	return s.db.WithContext(ctx).Exec(
-		"INSERT INTO mods (id, server_id, file_name, name, version, mod_id, file_size, uploaded_at, updated_at, enabled) "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "+
-			"ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
-		mod.Id, mod.ServerId, mod.FileName, mod.DisplayName, mod.Version, mod.ModId, mod.FileSize, uploaded, now, mod.Enabled).Error
+		"INSERT INTO mods (id, server_id, file_name, name, version, mod_id, file_size, uploaded_at, updated_at, enabled, "+
+			"mod_source, source_project_id, source_version_id, source_slug, source_url, source_hash, source_hash_algo) "+
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "+
+			"ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at, "+
+			"mod_source = excluded.mod_source, source_project_id = excluded.source_project_id, "+
+			"source_version_id = excluded.source_version_id, source_slug = excluded.source_slug, "+
+			"source_url = excluded.source_url, source_hash = excluded.source_hash, "+
+			"source_hash_algo = excluded.source_hash_algo",
+		mod.Id, mod.ServerId, mod.FileName, mod.DisplayName, mod.Version, mod.ModId, mod.FileSize, uploaded, now, mod.Enabled,
+		int32(mod.ModSource), mod.SourceProjectId, mod.SourceVersionId,
+		mod.SourceSlug, mod.SourceUrl, mod.SourceHash, mod.SourceHashAlgo).Error
 }
