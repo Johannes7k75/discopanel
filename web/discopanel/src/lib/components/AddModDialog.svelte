@@ -356,7 +356,7 @@
 	}}
 >
 	<DialogContent
-		class="max-h-[90vh] w-full max-w-[min(1500px,calc(100vw-2rem))] overflow-hidden"
+		class="max-h-[90vh] w-full max-w-[min(1500px,calc(100vw-2rem))]! overflow-hidden"
 	>
 		<DialogHeader>
 			<DialogTitle>Add mods</DialogTitle>
