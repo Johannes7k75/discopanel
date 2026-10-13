@@ -51,6 +51,61 @@ type ModSourcer interface {
 	SourceMod(ctx context.Context, q ModQuery) ([]ModCandidate, error)
 }
 
+// ModSearchResult is a normalized project hit from a mod indexer
+type ModSearchResult struct {
+	ProjectID    string
+	Slug         string
+	Title        string
+	Description  string
+	Author       string
+	IconURL      string
+	Downloads    int64
+	Categories   []string
+	Loaders      []string
+	GameVersions []string
+	PageURL      string
+}
+
+// ModVersion is a normalized project version from a mod indexer
+type ModVersion struct {
+	VersionID    string
+	DisplayName  string
+	VersionNum   string
+	ReleaseType  string
+	FileDate     string
+	Downloads    int64
+	DownloadURL  string
+	FileName     string
+	Hash         string
+	HashAlgo     string
+	GameVersions []string
+	Loaders      []string
+	Dependencies []string
+}
+
+// ModMatch is one fingerprint/lookup result pointing back at a known project
+type ModMatch struct {
+	ProjectID   string
+	VersionID   string
+	ProjectSlug string
+	FileName    string
+	Hash        string
+	HashAlgo    string
+	DownloadURL string
+}
+
+// Optional capability exposing mod browse / install / update checks
+type ModIndexer interface {
+	SearchMods(ctx context.Context, query, gameVersion, loader string, offset, limit int) ([]ModSearchResult, int, error)
+	GetMod(ctx context.Context, projectID string) (*ModSearchResult, error)
+	GetModVersions(ctx context.Context, projectID, gameVersion, loader string) ([]ModVersion, error)
+	// LatestVersionForHash returns the newest version whose file matches the given hash,
+	// optionally filtered to one game version + loader and one release channel.
+	LatestVersionForHash(ctx context.Context, hash, algo, gameVersion, loader string) (*ModVersion, error)
+	// MatchFingerprints resolves a batch of file hashes against the indexer's project database
+	MatchFingerprints(ctx context.Context, hashes []string, algo string) ([]ModMatch, error)
+}
+
 // Creates a ModpackIndexer from an API key and user agent
 type IndexerFactory func(apiKey string, userAgent string) ModpackIndexer
 
@@ -120,6 +175,27 @@ func NewIndexer(name string, apiKey string, userAgent string) (ModpackIndexer, e
 		return nil, fmt.Errorf("unknown indexer: %s", name)
 	}
 	return entry.factory(apiKey, userAgent), nil
+}
+
+// Creates a ModIndexer for the named platform; nil when the platform lacks a mod indexer
+func NewModIndexer(name string, apiKey string, userAgent string) (ModIndexer, bool) {
+	idx, err := NewIndexer(name, apiKey, userAgent)
+	if err != nil {
+		return nil, false
+	}
+	mod, ok := idx.(ModIndexer)
+	return mod, ok
+}
+
+// Maps a proto ModIndexer to the registry name; empty for UNSPECIFIED
+func ModIndexerName(idx v1.ModIndexer) string {
+	switch idx {
+	case v1.ModIndexer_MOD_INDEXER_CURSEFORGE:
+		return "fuego"
+	case v1.ModIndexer_MOD_INDEXER_MODRINTH:
+		return "modrinth"
+	}
+	return ""
 }
 
 // True when the indexer cannot work without its credential: it declares one and upstreams are contacted directly
