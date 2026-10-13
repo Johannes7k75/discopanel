@@ -4,15 +4,10 @@
 	import { Input } from '$lib/components/ui/input';
 	import { Switch } from '$lib/components/ui/switch';
 	import { Progress } from '$lib/components/ui/progress';
-	import {
-		Select,
-		SelectContent,
-		SelectItem,
-		SelectTrigger
-	} from '$lib/components/ui/select';
 	import { EmptyState, ConfirmDialog } from '$lib/components/app';
 	import AddModDialog from '$lib/components/AddModDialog.svelte';
 	import ChooseProviderDialog from '$lib/components/ChooseProviderDialog.svelte';
+	import ChangeVersionDialog from '$lib/components/ChangeVersionDialog.svelte';
 	import {
 		Loader2,
 		Upload,
@@ -26,7 +21,7 @@
 		CircleArrowUp,
 		HelpCircle,
 		ExternalLink,
-		ChevronDown
+		History
 	} from '@lucide/svelte';
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { modsDirectoryFor } from '$lib/stores/loaders';
@@ -194,70 +189,8 @@
 	}
 
 	// Per-row version picker state. We cache the version list per mod so
-	// the user can flip the picker open and closed without re-querying
-	// the indexer.
-	let versionsFor = $state<Record<string, Array<{
-		versionId: string;
-		versionNumber: string;
-		releaseType: number;
-		fileName: string;
-	}>>>({});
-	let loadingVersionsFor = $state<string>('');
-	let switchingFor = $state<string>('');
-
-	async function loadVersionsFor(mod: Mod) {
-		const idx = modSourceToIndexer(mod.modSource);
-		if (idx === ModIndexer.UNSPECIFIED) return;
-		const projectId = mod.sourceProjectId;
-		if (!projectId) return;
-		loadingVersionsFor = mod.fileName;
-		try {
-			const resp = await rpcClient.mod.getModVersions({
-				serverId: server.id,
-				indexer: idx,
-				projectId,
-				gameVersion: server.mcVersion || '',
-				loader: ''
-			});
-			versionsFor = {
-				...versionsFor,
-				[mod.fileName]: (resp.versions || []).map((v) => ({
-					versionId: v.versionId,
-					versionNumber: v.versionNumber,
-					releaseType: v.releaseType,
-					fileName: v.fileName
-				}))
-			};
-		} catch (err) {
-			notify.error('Could not load versions');
-			console.error(err);
-		} finally {
-			loadingVersionsFor = '';
-		}
-	}
-
-	async function changeVersion(mod: Mod, versionId: string) {
-		if (versionId === mod.sourceVersionId) return;
-		const idx = modSourceToIndexer(mod.modSource);
-		if (idx === ModIndexer.UNSPECIFIED) return;
-		switchingFor = mod.fileName;
-		try {
-			await rpcClient.mod.changeModVersion({
-				serverId: server.id,
-				fileName: mod.fileName,
-				indexer: idx,
-				projectId: mod.sourceProjectId,
-				versionId
-			});
-			notify.success('Switched version');
-			await loadMods();
-		} catch (err) {
-			notify.error('Could not change version');
-			console.error(err);
-		} finally {
-			switchingFor = '';
-		}
-	}
+	// The mod whose version the user wants to change. The dialog reads it.
+	let changeVersionMod = $state<Mod | null>(null);
 
 	function modSourceToIndexer(source: ModSource): ModIndexer {
 		switch (source) {
@@ -639,61 +572,15 @@
 										<span class="truncate text-sm font-medium">{mod.displayName}</span>
 										{#if mod.version}
 											{#if mod.sourceProjectId && mod.modSource !== ModSource.MANUAL && mod.modSource !== ModSource.UNSPECIFIED}
-												{@const versions = versionsFor[mod.fileName]}
-												{@const switching = switchingFor === mod.fileName}
-												<Select
-													type="single"
-													value={mod.sourceVersionId || mod.version}
-													onValueChange={(v: string | undefined) => {
-														if (v) changeVersion(mod, v);
-													}}
-													onOpenChange={(open: boolean) => {
-														if (open && !versions) loadVersionsFor(mod);
-													}}
-													disabled={switching}
+												<button
+													type="button"
+													class="inline-flex h-6 items-center gap-1 rounded border border-dashed px-2 text-xs transition-colors hover:bg-accent/40"
+													title="Change version of {mod.displayName}"
+													onclick={() => (changeVersionMod = mod)}
 												>
-													<SelectTrigger
-														class="h-6 w-auto min-w-32 max-w-48 gap-1 border-dashed px-2 text-xs"
-														title="Change version"
-													>
-														<span class="truncate">
-															{#if switching}
-																<Loader2 class="mr-1 inline size-3 animate-spin" />
-															{/if}
-															{mod.version}
-														</span>
-													</SelectTrigger>
-													<SelectContent>
-														{#if loadingVersionsFor === mod.fileName}
-															<div
-																class="flex items-center gap-2 px-2 py-1.5 text-xs text-muted-foreground"
-															>
-																<Loader2 class="size-3 animate-spin" />Loading
-																versions...
-															</div>
-														{:else if versions && versions.length > 0}
-															{#each versions as v (v.versionId)}
-																<SelectItem value={v.versionId}>
-																	{v.versionNumber}
-																	{#if v.releaseType === 2}
-																		(beta)
-																	{:else if v.releaseType === 3}
-																		(alpha)
-																	{/if}
-																	{#if v.versionId === mod.sourceVersionId}
-																		· installed
-																	{/if}
-																</SelectItem>
-															{/each}
-														{:else}
-															<div
-																class="px-2 py-1.5 text-xs text-muted-foreground"
-															>
-																No versions
-															</div>
-														{/if}
-													</SelectContent>
-												</Select>
+													<History class="size-3" />
+													<span>{mod.version}</span>
+												</button>
 											{:else}
 												<Badge variant="secondary" class="text-xs">{mod.version}</Badge>
 											{/if}
@@ -841,4 +728,12 @@
 	mods={buildChooseProviderList()}
 	onClose={() => (chooseProviderOpen = false)}
 	onAdopted={() => loadMods()}
+/>
+
+<ChangeVersionDialog
+	open={changeVersionMod !== null}
+	{server}
+	mod={changeVersionMod}
+	onClose={() => (changeVersionMod = null)}
+	onChanged={() => loadMods()}
 />
