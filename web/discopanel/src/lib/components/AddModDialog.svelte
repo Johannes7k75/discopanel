@@ -2,8 +2,6 @@
 	import { Button } from '$lib/components/ui/button';
 	import { Badge } from '$lib/components/ui/badge';
 	import { Input } from '$lib/components/ui/input';
-	import { Label } from '$lib/components/ui/label';
-	import { Progress } from '$lib/components/ui/progress';
 	import {
 		Select,
 		SelectContent,
@@ -14,7 +12,6 @@
 		Dialog,
 		DialogContent,
 		DialogDescription,
-		DialogFooter,
 		DialogHeader,
 		DialogTitle
 	} from '$lib/components/ui/dialog';
@@ -33,11 +30,15 @@
 		ChevronDown,
 		Minimize2,
 		PlusCircle,
-		History
+		CircleArrowUp
 	} from '@lucide/svelte';
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { notify } from '$lib/stores/activity.svelte';
-	import { modInstall, type ModInstallItem } from '$lib/stores/mod-install.svelte';
+	import {
+		modInstall,
+		type InstallQueueItem,
+		type ModInstallStatus
+	} from '$lib/stores/mod-install.svelte';
 	import {
 		ReleaseType,
 		ReleaseTypeSchema,
@@ -84,21 +85,6 @@
 		loaders: string[];
 	};
 
-	type QueuedMod = {
-		indexer: ModIndexer;
-		projectId: string;
-		title: string;
-		iconUrl: string;
-		versionId: string;
-		versionNumber: string;
-		releaseType: ReleaseType;
-		fileName: string;
-		dependencies: string[];
-		// Latest status from the shared install store. undefined =
-		// not yet started. Drives the per-row progress bar.
-		installStatus?: ModInstallItem['status'];
-	};
-
 	let indexer = $state<ModIndexer>(ModIndexer.MODRINTH);
 	let query = $state('');
 	let page = $state(1);
@@ -107,19 +93,16 @@
 	let results = $state<SearchHit[]>([]);
 	let loadingVersionFor = $state<string>('');
 	let versionsByProject = $state<Record<string, VersionHit[]>>({});
-	let queue = $state<QueuedMod[]>([]);
-	let showReview = $state(false);
-	let minimized = $state(false);
 
-	// Cache of projectId -> { title, iconUrl } so the dep popover can
-	// show real names instead of 'eXts2L7r'. undefined = not loaded.
-	// null = confirmed not found. Filled in lazily as popovers open.
-	let depProjects = $state<Record<string, { title: string; iconUrl: string; slug: string } | null | undefined>>({});
+	// Queue + per-mod install status both live in the shared store so
+	// the toast and the dialog agree on what's running, and the queue
+	// survives the dialog closing mid-install.
+	let queue = $derived(modInstall.queue);
+
+	let depProjects = $state<
+		Record<string, { title: string; iconUrl: string; slug: string } | null | undefined>
+	>({});
 	let loadingDepsFor = $state<string>('');
-
-	// Subscribe to the shared install store so the per-mod status + the
-	// toast stay in sync even after the dialog unmounts.
-	let installState = $derived(modInstall);
 
 	let installedProjectIds = $derived(
 		new Set(installedMods.map((m) => m.sourceProjectId).filter((s): s is string => !!s))
@@ -133,37 +116,42 @@
 	);
 	let serverLoaderName = $derived(loaderNameForServer(server.modLoader));
 
-	// Group the queue into "still to install" vs "already done / failed"
-	// so the per-row progress is visible at a glance and the dialog
-	// body stays compact as items complete.
-	let pendingQueue = $derived(queue.filter((m) => m.installStatus !== 'done' && m.installStatus !== 'failed'));
-	let doneQueue = $derived(queue.filter((m) => m.installStatus === 'done' || m.installStatus === 'failed'));
+	// Split the queue into "still to install" vs "already done / failed"
+	// for the split-pane display.
+	let pendingQueue = $derived(
+		queue.filter((m) => {
+			const s = modInstall.statusFor(m.projectId);
+			return s !== 'done' && s !== 'failed';
+		})
+	);
+	let doneQueue = $derived(
+		queue.filter((m) => {
+			const s = modInstall.statusFor(m.projectId);
+			return s === 'done' || s === 'failed';
+		})
+	);
 
 	$effect(() => {
 		if (open) {
 			untrack(() => runSearch());
 		} else {
+			// Reset only the search state. The queue + install state
+			// stay in the store so the toast and the reopen dialog
+			// pick up where they left off.
 			results = [];
-			queue = [];
 			versionsByProject = {};
 			page = 1;
 			query = '';
 			total = 0;
-			showReview = false;
-			minimized = false;
 		}
 	});
 
-	// The install store outlives the dialog. When the store goes from
-	// busy -> idle, the dialog may have been closed mid-install; make
-	// sure the parent list reloads so the user sees the new files.
+	// When the store finishes, refresh the parent list so the user
+	// sees the freshly installed jars.
 	$effect(() => {
-		if (installState.active) return;
-		if (installState.items.length === 0) return;
-		// install just finished
-		if (installState.total > 0) {
-			onInstalled?.();
-		}
+		if (modInstall.active) return;
+		if (modInstall.total === 0) return;
+		onInstalled?.();
 	});
 
 	function loaderNameForServer(loader: number): string {
@@ -274,10 +262,10 @@
 		return versions;
 	}
 
-	async function addToQueue(project: SearchHit) {
+	async function enqueue(project: SearchHit): Promise<boolean> {
 		if (queue.find((q) => q.projectId === project.projectId)) {
 			notify.info(`${project.title} is already in the list`);
-			return;
+			return false;
 		}
 		loadingVersionFor = project.projectId;
 		try {
@@ -285,35 +273,31 @@
 			const picked = pickDefaultVersion(versions);
 			if (!picked) {
 				notify.warning(`${project.title} has no downloadable versions`);
-				return;
+				return false;
 			}
-			queue = [
-				...queue,
-				{
-					indexer,
-					projectId: project.projectId,
-					title: project.title,
-					iconUrl: project.iconUrl,
-					versionId: picked.versionId,
-					versionNumber: picked.versionNumber,
-					releaseType: picked.releaseType,
-					fileName: picked.fileName,
-					dependencies: picked.dependencies
-				}
-			];
-			// Eagerly resolve dep names in the background so the popover
-			// is useful the moment the user opens it.
+			const item: InstallQueueItem = {
+				indexer,
+				projectId: project.projectId,
+				title: project.title,
+				iconUrl: project.iconUrl,
+				versionId: picked.versionId,
+				versionNumber: picked.versionNumber,
+				releaseType: picked.releaseType,
+				fileName: picked.fileName,
+				dependencies: picked.dependencies
+			};
+			modInstall.addToQueue(item);
 			resolveDepProjects(picked.dependencies);
+			return true;
 		} catch (err) {
 			notify.error(`Could not queue ${project.title}`);
 			console.error(err);
+			return false;
 		} finally {
 			loadingVersionFor = '';
 		}
 	}
 
-	// Add a dependency to the queue as a standalone item. Fetches the
-	// dep project, picks the latest stable version, and adds it.
 	async function addDepToQueue(depProjectId: string, fromIndexer: ModIndexer) {
 		if (queue.find((q) => q.projectId === depProjectId)) {
 			notify.info('Already in the list');
@@ -321,8 +305,8 @@
 		}
 		loadingVersionFor = depProjectId;
 		try {
-			// Use the saved project name if we resolved it, else the id
-			const name = depProjects[depProjectId]?.title || depProjectId;
+			const meta = depProjects[depProjectId];
+			const name = meta?.title || depProjectId;
 			const resp = await rpcClient.mod.getModVersions({
 				serverId: server.id,
 				indexer: fromIndexer,
@@ -347,20 +331,17 @@
 				notify.warning(`${name} has no downloadable versions`);
 				return;
 			}
-			queue = [
-				...queue,
-				{
-					indexer: fromIndexer,
-					projectId: depProjectId,
-					title: name,
-					iconUrl: depProjects[depProjectId]?.iconUrl || '',
-					versionId: picked.versionId,
-					versionNumber: picked.versionNumber,
-					releaseType: picked.releaseType,
-					fileName: picked.fileName,
-					dependencies: picked.dependencies
-				}
-			];
+			modInstall.addToQueue({
+				indexer: fromIndexer,
+				projectId: depProjectId,
+				title: name,
+				iconUrl: meta?.iconUrl || '',
+				versionId: picked.versionId,
+				versionNumber: picked.versionNumber,
+				releaseType: picked.releaseType,
+				fileName: picked.fileName,
+				dependencies: picked.dependencies
+			});
 			notify.success(`Added ${name}`);
 		} catch (err) {
 			notify.error('Could not add dependency');
@@ -370,16 +351,10 @@
 		}
 	}
 
-	// Fetches the project info for every dependency id that the user has
-	// not seen yet. Skips ids already covered by the queue or the
-	// installed set. Runs in parallel; safe to call repeatedly.
 	async function resolveDepProjects(ids: string[]) {
 		const toFetch: string[] = [];
 		for (const id of ids) {
 			if (depProjects[id] !== undefined) continue;
-			// Always resolve, even when the dep is already in the queue
-			// or installed. The cache lookup above is enough; we just
-			// want the human-readable name everywhere the id shows up.
 			toFetch.push(id);
 		}
 		if (toFetch.length === 0) return;
@@ -412,29 +387,19 @@
 		}
 	}
 
-	function removeFromQueue(projectId: string) {
-		queue = queue.filter((q) => q.projectId !== projectId);
-	}
-
-	function inQueue(projectId: string): boolean {
-		return queue.some((q) => q.projectId === projectId);
-	}
-
-	// All deps for a queued mod, with each entry tagged as missing or
-	// already satisfied (in the queue or on disk). Missing goes first.
-	function classifiedDepsFor(m: QueuedMod) {
+	function classifiedDepsFor(m: InstallQueueItem) {
 		const all = m.dependencies.map((id) => ({
 			id,
-			missing: !inQueue(id) && !installedProjectIds.has(id)
+			missing: !queue.some((q) => q.projectId === id) && !installedProjectIds.has(id)
 		}));
 		const missing = all.filter((d) => d.missing);
 		const satisfied = all.filter((d) => !d.missing);
 		return [...missing, ...satisfied];
 	}
 
-	function missingDepsFor(m: QueuedMod): number {
+	function missingDepsFor(m: InstallQueueItem): number {
 		return m.dependencies.filter(
-			(id) => !inQueue(id) && !installedProjectIds.has(id)
+			(id) => !queue.some((q) => q.projectId === id) && !installedProjectIds.has(id)
 		).length;
 	}
 
@@ -446,48 +411,37 @@
 		const versions = versionsByProject[projectId] || (await fetchVersions(projectId));
 		const picked = versions.find((v) => v.versionId === versionId);
 		if (!picked) return;
-		queue = queue.map((q) =>
-			q.projectId === projectId
-				? {
-						...q,
-						versionId: picked.versionId,
-						versionNumber: picked.versionNumber,
-						releaseType: picked.releaseType,
-						fileName: picked.fileName,
-						dependencies: picked.dependencies
-					}
-				: q
-		);
-		// Resolved dep ids may have changed; refresh them.
+		modInstall.updateInQueue(projectId, {
+			versionId: picked.versionId,
+			versionNumber: picked.versionNumber,
+			releaseType: picked.releaseType,
+			fileName: picked.fileName,
+			dependencies: picked.dependencies
+		});
 		resolveDepProjects(picked.dependencies);
 	}
 
 	async function installAll() {
 		if (queue.length === 0) return;
-		// Start the shared install so the per-page toast (rendered by
-		// ModInstallToast mounted in server-mods.svelte) picks it up
-		// even if the user closes this dialog mid-install.
 		modInstall.start(
 			queue.map((m) => ({
 				projectId: m.projectId,
 				title: m.title,
-				indexer: m.indexer,
+				indexer: m.indexer as number,
 				versionId: m.versionId
 			}))
 		);
-		// Bounded worker pool; well within CF/Modrinth per-second budgets.
 		const concurrency = 4;
 		let cursor = 0;
-		const items = modInstall.items;
 		const next = async (): Promise<void> => {
-			while (cursor < items.length) {
+			while (cursor < modInstall.items.length) {
 				const i = cursor++;
-				const m = items[i];
+				const m = modInstall.items[i];
 				modInstall.setStatus(m.projectId, 'installing');
 				try {
 					await rpcClient.mod.installModFromIndexer({
 						serverId: server.id,
-						indexer: m.indexer,
+						indexer: m.indexer as ModIndexer,
 						projectId: m.projectId,
 						versionId: m.versionId
 					});
@@ -499,23 +453,26 @@
 			}
 		};
 		await Promise.all(
-			Array.from({ length: Math.min(concurrency, items.length) }, () => next())
+			Array.from({ length: Math.min(concurrency, modInstall.items.length) }, () => next())
 		);
 		modInstall.finish();
-		const failed = items.filter((m) => m.status === 'failed').length;
-		const done = items.length - failed;
+		const failed = modInstall.items.filter((m) => m.status === 'failed').length;
+		const done = modInstall.items.length - failed;
 		if (failed === 0) {
-			notify.success(`Installed ${done} of ${items.length} mods`);
+			notify.success(`Installed ${done} of ${modInstall.items.length} mods`);
 		} else {
 			notify.warning(
-				`Installed ${done}, ${failed} failed: ${items
+				`Installed ${done}, ${failed} failed: ${modInstall.items
 					.filter((m) => m.status === 'failed')
 					.map((m) => m.title)
 					.join(', ')}`
 			);
 		}
-		minimized = false;
+		modInstall.clearQueue();
 		onInstalled?.();
+		// Close the dialog. The toast continues to show the final
+		// status and the user can re-open via the toast's Expand
+		// button to queue more mods.
 		onClose();
 	}
 
@@ -523,12 +480,8 @@
 		return Math.max(1, Math.ceil(total / 25));
 	}
 
-	// Live view of the install state, mapped to our QueuedMod row so
-	// the per-mod progress chip in the queue can react to the store
-	// while the dialog is still open.
-	function statusFor(projectId: string): ModInstallItem['status'] | undefined {
-		const it = installState.items.find((i) => i.projectId === projectId);
-		return it?.status;
+	function statusFor(projectId: string): ModInstallStatus | undefined {
+		return modInstall.statusFor(projectId);
 	}
 </script>
 
@@ -550,317 +503,240 @@
 		</DialogHeader>
 
 		<div
-			class="grid grid-cols-1 gap-4 overflow-hidden transition-all duration-200 {minimized
-				? 'h-12'
-				: 'h-[78vh] lg:grid-cols-[1fr_340px]'}"
+			class="grid h-[78vh] grid-cols-1 gap-4 overflow-hidden lg:grid-cols-[1fr_340px]"
 		>
-			{#if minimized}
-				<div class="flex items-center justify-between gap-3 px-1">
-					<div class="flex min-w-0 items-center gap-2">
-						<Loader2 class="size-4 shrink-0 animate-spin text-status-busy" />
-						<p class="truncate text-sm">
-							Installing in background — {installState.done}/{installState.total}
-							{#if installState.failed > 0}
-								· {installState.failed} failed
-							{/if}
-						</p>
+			<!-- Browse pane -->
+			<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
+				<div class="flex gap-1.5">
+					<button
+						type="button"
+						class="flex-1 rounded-md border px-3 py-2 text-sm transition-colors {indexer ===
+						ModIndexer.MODRINTH
+							? 'border-primary bg-primary/5 text-foreground'
+							: 'hover:bg-accent/40 text-muted-foreground'}"
+						onclick={() => {
+							if (indexer === ModIndexer.MODRINTH) return;
+							indexer = ModIndexer.MODRINTH;
+							page = 1;
+							runSearch();
+						}}
+					>
+						Modrinth
+					</button>
+					<button
+						type="button"
+						class="flex-1 rounded-md border px-3 py-2 text-sm transition-colors {indexer ===
+						ModIndexer.CURSEFORGE
+							? 'border-primary bg-primary/5 text-foreground'
+							: 'hover:bg-accent/40 text-muted-foreground'}"
+						onclick={() => {
+							if (indexer === ModIndexer.CURSEFORGE) return;
+							indexer = ModIndexer.CURSEFORGE;
+							page = 1;
+							runSearch();
+						}}
+					>
+						CurseForge
+					</button>
+				</div>
+
+				<div class="flex gap-2">
+					<div class="relative flex-1">
+						<Search
+							class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+						/>
+						<Input
+							class="h-9 pl-8"
+							placeholder={`Search ${indexerLabel(indexer)} mods...`}
+							bind:value={query}
+							onkeydown={onSearchKeydown}
+						/>
 					</div>
-					<Button variant="outline" size="sm" onclick={() => (minimized = false)}>
-						Restore
+					<Button size="sm" onclick={runSearch} disabled={loading}>
+						{#if loading}
+							<Loader2 class="size-4 animate-spin" />
+						{:else}
+							<Search class="size-4" />
+						{/if}
+						Search
 					</Button>
 				</div>
-			{:else}
-				<!-- Browse pane -->
-				<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
-					<div class="flex gap-1.5">
-						<button
-							type="button"
-							class="flex-1 rounded-md border px-3 py-2 text-sm transition-colors {indexer ===
-							ModIndexer.MODRINTH
-								? 'border-primary bg-primary/5 text-foreground'
-								: 'hover:bg-accent/40 text-muted-foreground'}"
-							onclick={() => {
-								if (indexer === ModIndexer.MODRINTH) return;
-								indexer = ModIndexer.MODRINTH;
-								page = 1;
-								runSearch();
-							}}
-						>
-							Modrinth
-						</button>
-						<button
-							type="button"
-							class="flex-1 rounded-md border px-3 py-2 text-sm transition-colors {indexer ===
-							ModIndexer.CURSEFORGE
-								? 'border-primary bg-primary/5 text-foreground'
-								: 'hover:bg-accent/40 text-muted-foreground'}"
-							onclick={() => {
-								if (indexer === ModIndexer.CURSEFORGE) return;
-								indexer = ModIndexer.CURSEFORGE;
-								page = 1;
-								runSearch();
-							}}
-						>
-							CurseForge
-						</button>
-					</div>
 
-					<div class="flex gap-2">
-						<div class="relative flex-1">
-							<Search
-								class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-							/>
-							<Input
-								class="h-9 pl-8"
-								placeholder={`Search ${indexerLabel(indexer)} mods...`}
-								bind:value={query}
-								onkeydown={onSearchKeydown}
-							/>
+				<p class="text-[11px] text-muted-foreground">
+					Filtering by MC {server.mcVersion || 'any version'} and
+					{serverLoaderName || 'any loader'}. {total > 0 ? `${total} results` : ''}
+				</p>
+
+				<div class="min-h-0 flex-1 overflow-y-auto pr-1">
+					{#if loading}
+						<div
+							class="flex h-full items-center justify-center text-sm text-muted-foreground"
+						>
+							<Loader2 class="mr-2 size-4 animate-spin" />Searching
+							{indexerLabel(indexer)}...
 						</div>
-						<Button size="sm" onclick={runSearch} disabled={loading}>
-							{#if loading}
-								<Loader2 class="size-4 animate-spin" />
-							{:else}
-								<Search class="size-4" />
-							{/if}
-							Search
-						</Button>
-					</div>
-
-					<p class="text-[11px] text-muted-foreground">
-						Filtering by MC {server.mcVersion || 'any version'} and
-						{serverLoaderName || 'any loader'}. {total > 0 ? `${total} results` : ''}
-					</p>
-
-					<div class="min-h-0 flex-1 overflow-y-auto pr-1">
-						{#if loading}
-							<div
-								class="flex h-full items-center justify-center text-sm text-muted-foreground"
-							>
-								<Loader2 class="mr-2 size-4 animate-spin" />Searching
-								{indexerLabel(indexer)}...
-							</div>
-						{:else if results.length === 0}
-							<div
-								class="flex h-full items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground"
-							>
-								{query
-									? 'No projects matched. Try a different query.'
-									: `No ${indexerLabel(indexer)} mods to show yet.`}
-							</div>
-						{:else}
-							<div class="space-y-1.5">
-								{#each results as r (r.projectId)}
-									{@const queued = inQueue(r.projectId)}
-									{@const loadingThis = loadingVersionFor === r.projectId}
-									{@const installedVersion = installedVersionByProject.get(r.projectId)}
-									{@const alreadyInstalled = installedVersion !== undefined}
-									<div
-										class="flex items-start gap-3 rounded-md border p-2 transition-colors hover:bg-accent/40 {queued
-											? 'border-primary/40 bg-primary/5'
-											: ''} {alreadyInstalled
-											? 'border-dashed bg-muted/20 opacity-60'
-											: ''}"
-									>
-										{#if r.iconUrl}
-											<img
-												src={r.iconUrl}
-												alt=""
-												class="size-10 shrink-0 rounded-md border object-cover"
-											/>
-										{:else}
-											<div
-												class="flex size-10 shrink-0 items-center justify-center rounded-md border bg-muted/40 text-muted-foreground"
-											>
-												<Package class="size-5" />
-											</div>
-										{/if}
-										<div class="min-w-0 flex-1">
-											<div class="flex flex-wrap items-center gap-1.5">
-												<h4 class="truncate text-sm font-medium">{r.title}</h4>
-												{#if r.pageUrl}
-													<a
-														href={r.pageUrl}
-														target="_blank"
-														rel="noopener noreferrer"
-														class="text-muted-foreground hover:text-foreground"
-													>
-														<ExternalLink class="size-3.5" />
-													</a>
-												{/if}
-												{#if alreadyInstalled}
-													<Badge variant="secondary" class="text-[10px]">installed</Badge>
-												{/if}
-											</div>
-											<p class="line-clamp-2 text-xs text-muted-foreground">
-												{r.description}
-											</p>
-											<div
-												class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
-											>
-												{#if r.author}
-													<span>{r.author}</span>
-													<span>·</span>
-												{/if}
-												<span>{r.downloads.toLocaleString()} downloads</span>
-											</div>
-										</div>
-										<Button
-											size="sm"
-											variant={queued ? 'outline' : alreadyInstalled ? 'outline' : 'default'}
-											disabled={loadingThis}
-											onclick={() => addToQueue(r)}
+					{:else if results.length === 0}
+						<div
+							class="flex h-full items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground"
+						>
+							{query
+								? 'No projects matched. Try a different query.'
+								: `No ${indexerLabel(indexer)} mods to show yet.`}
+						</div>
+					{:else}
+						<div class="space-y-1.5">
+							{#each results as r (r.projectId)}
+								{@const queued = queue.some((q) => q.projectId === r.projectId)}
+								{@const loadingThis = loadingVersionFor === r.projectId}
+								{@const installedVersion = installedVersionByProject.get(r.projectId)}
+								{@const alreadyInstalled = installedVersion !== undefined}
+								<div
+									class="flex items-start gap-3 rounded-md border p-2 transition-colors hover:bg-accent/40 {queued
+										? 'border-primary/40 bg-primary/5'
+										: ''} {alreadyInstalled
+										? 'border-dashed bg-muted/20 opacity-60'
+										: ''}"
+								>
+									{#if r.iconUrl}
+										<img
+											src={r.iconUrl}
+											alt=""
+											class="size-10 shrink-0 rounded-md border object-cover"
+										/>
+									{:else}
+										<div
+											class="flex size-10 shrink-0 items-center justify-center rounded-md border bg-muted/40 text-muted-foreground"
 										>
-											{#if loadingThis}
-												<Loader2 class="size-4 animate-spin" />
-											{:else if queued}
-												<Check class="size-4" />
-												Added
-											{:else if alreadyInstalled}
-												<RefreshCw class="size-4" />
-												Re-add
-											{:else}
-												<Plus class="size-4" />
-												Add
+											<Package class="size-5" />
+										</div>
+									{/if}
+									<div class="min-w-0 flex-1">
+										<div class="flex flex-wrap items-center gap-1.5">
+											<h4 class="truncate text-sm font-medium">{r.title}</h4>
+											{#if r.pageUrl}
+												<a
+													href={r.pageUrl}
+													target="_blank"
+													rel="noopener noreferrer"
+													class="text-muted-foreground hover:text-foreground"
+												>
+													<ExternalLink class="size-3.5" />
+												</a>
 											{/if}
-										</Button>
+											{#if alreadyInstalled}
+												<Badge variant="secondary" class="text-[10px]">installed</Badge>
+											{/if}
+										</div>
+										<p class="line-clamp-2 text-xs text-muted-foreground">
+											{r.description}
+										</p>
+										<div
+											class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
+										>
+											{#if r.author}
+												<span>{r.author}</span>
+												<span>·</span>
+											{/if}
+											<span>{r.downloads.toLocaleString()} downloads</span>
+										</div>
 									</div>
-								{/each}
-							</div>
-						{/if}
-					</div>
-
-					<div class="flex items-center justify-between border-t pt-2 text-xs">
-						<Button
-							variant="outline"
-							size="sm"
-							disabled={page <= 1}
-							onclick={() => {
-								page = Math.max(1, page - 1);
-								runSearch();
-							}}
-						>
-							Previous
-						</Button>
-						<span class="text-muted-foreground">Page {page} of {totalPages()}</span>
-						<Button
-							variant="outline"
-							size="sm"
-							disabled={page >= totalPages()}
-							onclick={() => {
-								page = page + 1;
-								runSearch();
-							}}
-						>
-							Next
-						</Button>
-					</div>
+									<Button
+										size="sm"
+										variant={queued ? 'outline' : alreadyInstalled ? 'outline' : 'default'}
+										disabled={loadingThis}
+										onclick={() => enqueue(r)}
+									>
+										{#if loadingThis}
+											<Loader2 class="size-4 animate-spin" />
+										{:else if queued}
+											<Check class="size-4" />
+											Added
+										{:else if alreadyInstalled}
+											<RefreshCw class="size-4" />
+											Re-add
+										{:else}
+											<Plus class="size-4" />
+											Add
+										{/if}
+									</Button>
+								</div>
+							{/each}
+						</div>
+					{/if}
 				</div>
 
-				<!-- Queue pane -->
-				<div
-					class="flex min-h-0 flex-col rounded-lg border bg-muted/20"
-				>
-					<div class="flex items-center justify-between border-b px-3 py-2">
-						<h4 class="text-sm font-semibold">Install list</h4>
-						<Badge variant="secondary">{queue.length}</Badge>
-					</div>
-					<div class="min-h-0 flex-1 overflow-y-auto p-2">
-						{#if queue.length === 0}
-							<div
-								class="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground"
-							>
-								Pick mods from the left to queue them here. The list installs in one
-								batch on confirm.
-							</div>
-						{:else}
-							<!-- "Installed" section: mods that already finished -->
-							{#if doneQueue.length > 0}
-								<div class="mb-2">
-									<p
-										class="mb-1 px-1 text-[10px] tracking-wider text-muted-foreground uppercase"
-									>
-										Installed ({doneQueue.length})
-									</p>
-									<ul class="space-y-1">
-										{#each doneQueue as m (m.projectId)}
-											{@const versions = versionsByProject[m.projectId] || []}
-											{@const status = m.installStatus}
-											<li
-												class="rounded-md border bg-card/40 p-2 opacity-60"
-											>
-												<div class="flex items-start gap-2">
-													{#if m.iconUrl}
-														<img
-															src={m.iconUrl}
-															alt=""
-															class="size-7 shrink-0 rounded border object-cover grayscale"
-														/>
-													{:else}
-														<div
-															class="flex size-7 shrink-0 items-center justify-center rounded border bg-muted/40 text-muted-foreground"
-														>
-															<Package class="size-3.5" />
-														</div>
-													{/if}
-													<div class="min-w-0 flex-1">
-														<div class="flex items-center gap-1.5">
-															<span class="truncate text-xs font-medium">{m.title}</span>
-															<Badge
-																variant={m.releaseType === ReleaseType.RELEASE
-																	? 'default'
-																	: 'outline'}
-																class="text-[10px]"
-															>
-																{m.versionNumber}
-															</Badge>
-														</div>
-														<p
-															class="mt-0.5 text-[10px] text-muted-foreground"
-														>
-															{status === 'failed' ? '✕ failed' : '✓ installed'}
-														</p>
-													</div>
-												</div>
-											</li>
-										{/each}
-									</ul>
-								</div>
-							{/if}
-							<!-- "To install" section: queued mods that are still pending or running -->
-							{#if pendingQueue.length > 0}
-								{#if doneQueue.length > 0}
-									<p
-										class="mb-1 mt-2 px-1 text-[10px] tracking-wider text-muted-foreground uppercase"
-									>
-										To install ({pendingQueue.length})
-									</p>
-								{/if}
-								<ul class="space-y-2">
-									{#each pendingQueue as m (m.projectId)}
-										{@const versions = versionsByProject[m.projectId] || []}
-										{@const missing = missingDepsFor(m)}
-										{@const allDeps = classifiedDepsFor(m)}
-										{@const status = m.installStatus}
-										{@const isInstalling = status === 'installing'}
-										<li class="rounded-md border bg-card p-2">
+				<div class="flex items-center justify-between border-t pt-2 text-xs">
+					<Button
+						variant="outline"
+						size="sm"
+						disabled={page <= 1}
+						onclick={() => {
+							page = Math.max(1, page - 1);
+							runSearch();
+						}}
+					>
+						Previous
+					</Button>
+					<span class="text-muted-foreground">Page {page} of {totalPages()}</span>
+					<Button
+						variant="outline"
+						size="sm"
+						disabled={page >= totalPages()}
+						onclick={() => {
+							page = page + 1;
+							runSearch();
+						}}
+					>
+						Next
+					</Button>
+				</div>
+			</div>
+
+			<!-- Queue pane -->
+			<div
+				class="flex min-h-0 flex-col rounded-lg border bg-muted/20"
+			>
+				<div class="flex items-center justify-between border-b px-3 py-2">
+					<h4 class="text-sm font-semibold">Install list</h4>
+					<Badge variant="secondary">{queue.length}</Badge>
+				</div>
+				<div class="min-h-0 flex-1 overflow-y-auto p-2">
+					{#if queue.length === 0}
+						<div
+							class="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground"
+						>
+							Pick mods from the left to queue them here. The list installs in one
+							batch on confirm.
+						</div>
+					{:else}
+						{#if doneQueue.length > 0}
+							<div class="mb-2">
+								<p
+									class="mb-1 px-1 text-[10px] tracking-wider text-muted-foreground uppercase"
+								>
+									Installed ({doneQueue.length})
+								</p>
+								<ul class="space-y-1">
+									{#each doneQueue as m (m.projectId)}
+										{@const status = statusFor(m.projectId)}
+										<li class="rounded-md border bg-card/40 p-2 opacity-60">
 											<div class="flex items-start gap-2">
 												{#if m.iconUrl}
 													<img
 														src={m.iconUrl}
 														alt=""
-														class="size-8 shrink-0 rounded border object-cover"
+														class="size-7 shrink-0 rounded border object-cover grayscale"
 													/>
 												{:else}
 													<div
-														class="flex size-8 shrink-0 items-center justify-center rounded border bg-muted/40 text-muted-foreground"
+														class="flex size-7 shrink-0 items-center justify-center rounded border bg-muted/40 text-muted-foreground"
 													>
-														<Package class="size-4" />
+														<Package class="size-3.5" />
 													</div>
 												{/if}
 												<div class="min-w-0 flex-1">
 													<div class="flex items-center gap-1.5">
-														<span class="truncate text-sm font-medium">{m.title}</span>
+														<span class="truncate text-xs font-medium">{m.title}</span>
 														<Badge
 															variant={m.releaseType === ReleaseType.RELEASE
 																? 'default'
@@ -869,185 +745,243 @@
 														>
 															{m.versionNumber}
 														</Badge>
-														{#if status === 'installing'}
-															<Loader2 class="size-3 animate-spin text-status-busy" />
-														{/if}
 													</div>
-													{#if versions.length > 0}
-														<Select
-															type="single"
-															value={m.versionId}
-															onValueChange={(v: string | undefined) => {
-																if (v) changeVersionInQueue(m.projectId, v);
-															}}
-															disabled={isInstalling}
-														>
-															<SelectTrigger
-																class="mt-1 h-7 w-full text-xs"
-																title="Change version"
-															>
-																<span class="truncate">
-																	{m.versionNumber}
-																	{#if m.releaseType && m.releaseType !== ReleaseType.RELEASE}
-																		({enumLabel(ReleaseTypeSchema, m.releaseType)})
-																	{/if}
-																</span>
-															</SelectTrigger>
-															<SelectContent>
-																{#each versions as v (v.versionId)}
-																	{@const compat = isCompatible(v)}
-																	<SelectItem value={v.versionId}>
-																		<span class={compat ? '' : 'text-muted-foreground'}>
-																			{v.versionNumber}
-																			{#if v.releaseType && v.releaseType !== ReleaseType.RELEASE}
-																				({enumLabel(ReleaseTypeSchema, v.releaseType)})
-																			{/if}
-																			{#if !compat}· incompatible{/if}
-																		</span>
-																	</SelectItem>
-																{/each}
-															</SelectContent>
-														</Select>
-													{/if}
-													{#if allDeps.length > 0}
-														<Popover>
-															<PopoverTrigger>
-																<button
-																	type="button"
-																	class="mt-1.5 inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors {missing > 0
-																		? 'border-status-busy/30 bg-status-busy/5 text-status-busy hover:bg-status-busy/10'
-																		: 'border-border bg-background text-muted-foreground hover:bg-accent/40'}"
-																	title="Click to see this mod's dependencies"
-																>
-																	<AlertTriangle class="size-3" />
-																	<span>
-																				{missing} {missing === 1 ? 'dep' : 'deps'} missing
-																			{#if allDeps.length > missing}
-																					· {allDeps.length - missing} total
-																				{/if}
-																		</span>
-																	<ChevronDown class="size-3" />
-																</button>
-															</PopoverTrigger>
-															<PopoverContent class="w-80 p-2" align="start">
-																<p
-																	class="px-2 py-1.5 text-[11px] text-muted-foreground"
-																>
-																	{allDeps.length}
-																	{allDeps.length === 1 ? ' dependency' : ' dependencies'} this
-																	mod declares. Missing ones are at the top.
-																</p>
-																<ul class="space-y-0.5">
-																	{#each allDeps as dep (dep.id)}
-																		{@const meta = depProjects[dep.id]}
-																		{@const name = meta?.title || dep.id}
-																		{@const satisfied = !dep.missing}
-																		{@const inQ = inQueue(dep.id)}
-																		<li>
-																			<div
-																				class="flex items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-accent/40"
-																			>
-																				<button
-																					type="button"
-																					class="min-w-0 flex-1 truncate text-left {satisfied
-																						? 'text-muted-foreground line-through'
-																						: ''}"
-																					title="Search for {name}"
-																					onclick={() => {
-																						query = name;
-																						page = 1;
-																						runSearch();
-																					}}
-																				>
-																					{name}
-																				</button>
-																				{#if satisfied}
-																					<Check class="size-3 shrink-0 text-status-ok" />
-																				{:else if inQ}
-																					<Check class="size-3 shrink-0 text-muted-foreground" />
-																				{:else}
-																					<Button
-																						size="icon"
-																						variant="ghost"
-																						class="size-5 shrink-0"
-																						title="Add {name} to the install list"
-																						onclick={() => addDepToQueue(dep.id, m.indexer)}
-																						disabled={loadingVersionFor === dep.id}
-																					>
-																						<PlusCircle class="size-3.5" />
-																					</Button>
-																				{/if}
-																			</div>
-																		</li>
-																	{/each}
-																</ul>
-															</PopoverContent>
-														</Popover>
-													{/if}
+													<p class="mt-0.5 text-[10px] text-muted-foreground">
+														{status === 'failed' ? '✕ failed' : '✓ installed'}
+													</p>
 												</div>
-												<Button
-													size="icon"
-													variant="ghost"
-													class="size-7 shrink-0 text-muted-foreground hover:text-status-danger disabled:opacity-30"
-													onclick={() => removeFromQueue(m.projectId)}
-													disabled={isInstalling}
-													title="Remove from list"
-												>
-													<Trash2 class="size-3.5" />
-												</Button>
 											</div>
-											<!-- Per-mod progress bar: visible while the install is in
-											     flight, hidden when the mod is settled (done /
-											     failed) because the row already shows the status
-											     in the header. -->
-											{#if isInstalling}
-												<Progress value={undefined} class="mt-2 h-1 animate-pulse" />
-											{/if}
 										</li>
 									{/each}
 								</ul>
-							{/if}
+							</div>
 						{/if}
-					</div>
-					<div class="border-t p-2">
-						{#if totalMissingDeps > 0}
-							<p
-								class="mb-2 flex items-center gap-1.5 text-[11px] text-status-busy"
-							>
-								<AlertTriangle class="size-3" />
-								{totalMissingDeps} required
-								{totalMissingDeps === 1 ? 'dependency' : 'dependencies'} not in this list
-								and not yet installed.
-							</p>
-						{/if}
-						<div class="flex gap-2">
-							<Button
-								class="flex-1"
-								disabled={pendingQueue.length === 0 || installState.active}
-								onclick={installAll}
-							>
-								{#if installState.active}
-									<Loader2 class="size-4 animate-spin" />
-									Installing ({installState.done}/{installState.total})
-								{:else}
-									<Download class="size-4" />
-									Review and Install ({pendingQueue.length})
-								{/if}
-							</Button>
-							{#if installState.active && !minimized}
-								<Button
-									variant="outline"
-									size="icon"
-									title="Minimize — runs in the background, click the toast to bring this back"
-									onclick={() => (minimized = true)}
+						{#if pendingQueue.length > 0}
+							{#if doneQueue.length > 0}
+								<p
+									class="mb-1 mt-2 px-1 text-[10px] tracking-wider text-muted-foreground uppercase"
 								>
-									<Minimize2 class="size-4" />
-								</Button>
+									To install ({pendingQueue.length})
+								</p>
 							{/if}
-						</div>
+							<ul class="space-y-2">
+								{#each pendingQueue as m (m.projectId)}
+									{@const versions = versionsByProject[m.projectId] || []}
+									{@const missing = missingDepsFor(m)}
+									{@const allDeps = classifiedDepsFor(m)}
+									{@const status = statusFor(m.projectId)}
+									{@const isInstalling = status === 'installing'}
+									<li class="rounded-md border bg-card p-2">
+										<div class="flex items-start gap-2">
+											{#if m.iconUrl}
+												<img
+													src={m.iconUrl}
+													alt=""
+													class="size-8 shrink-0 rounded border object-cover"
+												/>
+											{:else}
+												<div
+													class="flex size-8 shrink-0 items-center justify-center rounded border bg-muted/40 text-muted-foreground"
+												>
+													<Package class="size-4" />
+												</div>
+											{/if}
+											<div class="min-w-0 flex-1">
+												<div class="flex items-center gap-1.5">
+													<span class="truncate text-sm font-medium">{m.title}</span>
+													<Badge
+														variant={m.releaseType === ReleaseType.RELEASE
+															? 'default'
+															: 'outline'}
+														class="text-[10px]"
+													>
+														{m.versionNumber}
+													</Badge>
+													{#if isInstalling}
+														<Loader2 class="size-3 animate-spin text-status-busy" />
+													{/if}
+												</div>
+												{#if versions.length > 0}
+													<Select
+														type="single"
+														value={m.versionId}
+														onValueChange={(v: string | undefined) => {
+															if (v) changeVersionInQueue(m.projectId, v);
+														}}
+														disabled={isInstalling}
+													>
+														<SelectTrigger class="mt-1 h-7 w-full text-xs" title="Change version">
+															<span class="truncate">
+																{m.versionNumber}
+																{#if m.releaseType && m.releaseType !== ReleaseType.RELEASE}
+																	({enumLabel(ReleaseTypeSchema, m.releaseType)})
+																{/if}
+															</span>
+														</SelectTrigger>
+														<SelectContent>
+															{#each versions as v (v.versionId)}
+																{@const compat = isCompatible(v)}
+																<SelectItem value={v.versionId}>
+																	<span class={compat ? '' : 'text-muted-foreground'}>
+																		{v.versionNumber}
+																		{#if v.releaseType && v.releaseType !== ReleaseType.RELEASE}
+																			({enumLabel(ReleaseTypeSchema, v.releaseType)})
+																		{/if}
+																		{#if !compat}· incompatible{/if}
+																	</span>
+																</SelectItem>
+															{/each}
+														</SelectContent>
+													</Select>
+												{/if}
+												{#if allDeps.length > 0}
+													<Popover>
+														<PopoverTrigger>
+															<button
+																type="button"
+																class="mt-1.5 inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors {missing > 0
+																	? 'border-status-busy/30 bg-status-busy/5 text-status-busy hover:bg-status-busy/10'
+																	: 'border-border bg-background text-muted-foreground hover:bg-accent/40'}"
+																title="Click to see this mod's dependencies"
+															>
+																<AlertTriangle class="size-3" />
+																<span>
+																	{missing} {missing === 1 ? 'dep' : 'deps'} missing
+																	{#if allDeps.length > missing}
+																			· {allDeps.length - missing} total
+																	{/if}
+																</span>
+																<ChevronDown class="size-3" />
+															</button>
+														</PopoverTrigger>
+														<PopoverContent class="w-80 p-2" align="start">
+															<p
+																class="px-2 py-1.5 text-[11px] text-muted-foreground"
+															>
+																{allDeps.length}
+																{allDeps.length === 1 ? ' dependency' : ' dependencies'} this
+																mod declares. Missing ones are at the top.
+															</p>
+															<ul class="space-y-0.5">
+																{#each allDeps as dep (dep.id)}
+																	{@const meta = depProjects[dep.id]}
+																	{@const name = meta?.title || dep.id}
+																	{@const satisfied = !dep.missing}
+																	{@const inQ = queue.some((q) => q.projectId === dep.id)}
+																	<li>
+																		<div
+																			class="flex items-center gap-1.5 rounded px-2 py-1 text-xs hover:bg-accent/40"
+																		>
+																			<button
+																				type="button"
+																				class="min-w-0 flex-1 truncate text-left {satisfied
+																					? 'text-muted-foreground line-through'
+																					: ''}"
+																				title="Search for {name}"
+																				onclick={() => {
+																					query = name;
+																					page = 1;
+																					runSearch();
+																				}}
+																			>
+																				{name}
+																			</button>
+																			{#if satisfied}
+																				<Check class="size-3 shrink-0 text-status-ok" />
+																			{:else if inQ}
+																				<Check class="size-3 shrink-0 text-muted-foreground" />
+																			{:else}
+																				<Button
+																					size="icon"
+																					variant="ghost"
+																					class="size-5 shrink-0"
+																					title="Add {name} to the install list"
+																					onclick={() => addDepToQueue(dep.id, m.indexer)}
+																					disabled={loadingVersionFor === dep.id}
+																				>
+																					<PlusCircle class="size-3.5" />
+																				</Button>
+																			{/if}
+																		</div>
+																	</li>
+																{/each}
+															</ul>
+														</PopoverContent>
+													</Popover>
+												{/if}
+											</div>
+											<Button
+												size="icon"
+												variant="ghost"
+												class="size-7 shrink-0 text-muted-foreground hover:text-status-danger disabled:opacity-30"
+												onclick={() => modInstall.removeFromQueue(m.projectId)}
+												disabled={isInstalling}
+												title="Remove from list"
+											>
+												<Trash2 class="size-3.5" />
+											</Button>
+										</div>
+										<!-- Per-mod install progress. The bar shows the live
+										     status from the shared store; before the mod
+										     enters the install it has no bar. -->
+										{#if status === 'installing'}
+											<div
+												class="mt-2 h-1 w-full overflow-hidden rounded-full bg-muted"
+											>
+												<div
+													class="h-full w-1/3 animate-[indeterminate_1.4s_ease-in-out_infinite] bg-status-busy"
+												></div>
+											</div>
+										{:else if status === 'pending'}
+											<div
+												class="mt-2 h-1 w-full overflow-hidden rounded-full bg-muted"
+												title="Queued for install"
+											>
+												<div class="h-full w-1/4 bg-muted-foreground/30"></div>
+											</div>
+										{/if}
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					{/if}
+				</div>
+				<div class="border-t p-2">
+					{#if totalMissingDeps > 0}
+						<p class="mb-2 flex items-center gap-1.5 text-[11px] text-status-busy">
+							<AlertTriangle class="size-3" />
+							{totalMissingDeps} required
+							{totalMissingDeps === 1 ? 'dependency' : 'dependencies'} not in this list
+							and not yet installed.
+						</p>
+					{/if}
+					<div class="flex gap-2">
+						<Button
+							class="flex-1"
+							disabled={pendingQueue.length === 0 || modInstall.active}
+							onclick={installAll}
+						>
+							{#if modInstall.active}
+								<Loader2 class="size-4 animate-spin" />
+								Installing ({modInstall.done}/{modInstall.total})
+							{:else}
+								<Download class="size-4" />
+								Review and Install ({pendingQueue.length})
+							{/if}
+						</Button>
+						{#if modInstall.active}
+							<Button
+								variant="outline"
+								size="icon"
+								title="Minimize — the install runs in the background, click the toast's expand button to bring this dialog back"
+								onclick={onClose}
+							>
+								<Minimize2 class="size-4" />
+							</Button>
+						{/if}
 					</div>
 				</div>
-			{/if}
+			</div>
 		</div>
 	</DialogContent>
 </Dialog>

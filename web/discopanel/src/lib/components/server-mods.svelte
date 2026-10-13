@@ -577,7 +577,6 @@
 								<Loader2 class="size-4 animate-spin" />
 							{:else}
 								<RefreshCw class="size-4" />
-								<CircleArrowUp class="size-3.5 text-amber-500 dark:text-amber-400" />
 							{/if}
 							Check for updates
 						</Button>
@@ -710,6 +709,9 @@
 										{/if}
 										<Badge data-src="" variant={src.tone} class="text-[10px]">{src.text}</Badge>
 										{#if hasUpdate && update}
+											<span title="Update available">
+												<CircleArrowUp class="size-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
+											</span>
 											<Button
 												size="sm"
 												variant="default"
@@ -864,4 +866,4 @@
 	onChanged={() => loadMods()}
 />
 
-<ModInstallToast />
+<ModInstallToast onExpand={() => (addDialogOpen = true)} />
