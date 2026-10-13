@@ -11,7 +11,17 @@
 	import { rpcClient } from '$lib/api/rpc-client';
 	import { create } from '@bufbuild/protobuf';
 	import { notify } from '$lib/stores/activity.svelte';
-	import { Loader2, Save, RotateCcw, Lock, Camera, CircleArrowUp } from '@lucide/svelte';
+	import {
+		Loader2,
+		Save,
+		RotateCcw,
+		Lock,
+		Camera,
+		CircleArrowUp,
+		ExternalLink,
+		RefreshCw,
+		BellOff
+	} from '@lucide/svelte';
 	import type { Server, IndexedModpack } from '$lib/proto/discopanel/v1/storage_pb';
 	import {
 		ServerStatus,
@@ -79,10 +89,17 @@
 
 	let modpack = $state<IndexedModpack | null>(null);
 	let modpackVersions = $state<Version[]>([]);
+	let loadedModpackId = $state<string | null>(null);
+	let selectionInitializedFor = $state<string | null>(null);
 	let loadingModpack = $state(false);
+	let checkingForUpdates = $state(false);
+	let lastCheckedAt = $state<number | null>(null);
 	let selectedModpackVersion = $state('');
 	let updatingModpack = $state(false);
 	let ignoringUpdate = $state(false);
+	let pendingVersion = $state<string | null>(null);
+
+	const CHECK_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
 
 	let modpackVersionLabel = $derived(
 		(id: string) => modpackVersions.find((v) => v.id === id)?.displayName || id
@@ -91,36 +108,161 @@
 		stopped &&
 			!updatingModpack &&
 			!loadingModpack &&
-			!!selectedModpackVersion &&
+			!checkingForUpdates &&
+			!pendingVersion &&
 			selectedModpackVersion !== server.modpackVersionId
 	);
+	let modpackVersionSummary = $derived(
+		selectedModpackVersion
+			? modpackVersionLabel(selectedModpackVersion)
+			: 'latest release'
+	);
+	let checkCooldownRemaining = $derived.by(() => {
+		if (!lastCheckedAt) return 0;
+		return Math.max(0, CHECK_COOLDOWN_MS - (Date.now() - lastCheckedAt));
+	});
+	let checkOnCooldown = $derived(checkCooldownRemaining > 0);
 
-	// Pack metadata and versions follow the linked pack
+	// Reload only when the linked modpack id actually changes, not on every prop update
 	$effect(() => {
 		const id = server.modpackId;
+		if (id === loadedModpackId) return;
+		loadedModpackId = id;
+		pendingVersion = null;
+		// The selection is about to be re-initialized once versions arrive
+		selectionInitializedFor = null;
+		if (!id) {
+			modpack = null;
+			modpackVersions = [];
+			selectedModpackVersion = '';
+			return;
+		}
 		untrack(() => loadModpack(id));
 	});
 
 	async function loadModpack(id: string) {
-		modpack = null;
-		modpackVersions = [];
-		selectedModpackVersion = '';
-		if (!id) return;
+		// Only fetch what we don't already have
+		const haveModpack = !!modpack && modpack.id === id;
+		const haveVersions = modpackVersions.length > 0;
+		if (haveModpack && haveVersions) return;
+
 		loadingModpack = true;
 		try {
-			const [pack, versions] = await Promise.all([
-				rpcClient.modpack.getModpack({ id }),
-				rpcClient.modpack.getModpackVersions({ id, gameVersion: '', modLoader: '' })
-			]);
-			if (server.modpackId !== id) return;
-			modpack = pack.modpack ?? null;
-			modpackVersions = versions.versions ?? [];
-			selectedModpackVersion = server.modpackUpdateVersionId || server.modpackVersionId || '';
+			if (!haveModpack && !haveVersions) {
+				const [pack, versions] = await Promise.all([
+					rpcClient.modpack.getModpack({ id }),
+					rpcClient.modpack.getModpackVersions({ id, gameVersion: '', modLoader: '' })
+				]);
+				if (loadedModpackId !== id) return;
+				modpack = pack.modpack ?? null;
+				if (versionsChanged(modpackVersions, versions.versions ?? [])) {
+					modpackVersions = versions.versions ?? [];
+				}
+				lastCheckedAt = Date.now();
+			} else if (!haveModpack) {
+				const pack = await rpcClient.modpack.getModpack({ id });
+				if (loadedModpackId !== id) return;
+				modpack = pack.modpack ?? null;
+			} else {
+				const versions = await rpcClient.modpack.getModpackVersions({
+					id,
+					gameVersion: '',
+					modLoader: ''
+				});
+				if (loadedModpackId !== id) return;
+				if (versionsChanged(modpackVersions, versions.versions ?? [])) {
+					modpackVersions = versions.versions ?? [];
+				}
+				lastCheckedAt = Date.now();
+			}
 		} catch (error) {
-			console.error('Failed to load modpack versions:', error);
+			console.error('Failed to load modpack:', error);
 		} finally {
 			loadingModpack = false;
 		}
+	}
+
+	// True when the new version list differs in a way the user would notice
+	function versionsChanged(prev: Version[], next: Version[]): boolean {
+		if (prev.length !== next.length) return true;
+		for (let i = 0; i < prev.length; i++) {
+			const a = prev[i];
+			const b = next[i];
+			if (!a || !b || a.id !== b.id) return true;
+			const aDate = a.fileDate ? Number(a.fileDate.seconds) : 0;
+			const bDate = b.fileDate ? Number(b.fileDate.seconds) : 0;
+			if (aDate !== bDate) return true;
+		}
+		return false;
+	}
+
+	// Initialize the dropdown once per modpack load. The parent page re-polls
+	// getServer every 5s, which produces a fresh Server object each time — without
+	// this guard, a non-started server (modpackVersionId == "") would clobber the
+	// user's selection back to "Latest version" on every poll.
+	$effect(() => {
+		if (modpackVersions.length === 0) return;
+
+		// A queued install always wins so the user sees what they just pinned
+		if (pendingVersion) {
+			const match = modpackVersions.find(
+				(v) => v.id === pendingVersion || v.versionNumber === pendingVersion
+			);
+			selectedModpackVersion = match?.id ?? pendingVersion;
+			return;
+		}
+
+		// First time versions land for this modpack, seed the selection from the server
+		if (loadedModpackId && loadedModpackId !== selectionInitializedFor) {
+			if (server.modpackVersionId) {
+				const match = modpackVersions.find((v) => v.id === server.modpackVersionId);
+				selectedModpackVersion = match?.id ?? server.modpackVersionId;
+			} else {
+				selectedModpackVersion = '';
+			}
+			selectionInitializedFor = loadedModpackId;
+		}
+	});
+
+	// Clear the pending state once the provisioner reports the new version as installed
+	$effect(() => {
+		if (!pendingVersion) return;
+		if (server.modpackVersionId === pendingVersion) {
+			pendingVersion = null;
+		}
+	});
+
+	async function checkForUpdates() {
+		const id = server.modpackId;
+		if (!id || checkingForUpdates) return;
+		if (checkOnCooldown) {
+			const minutes = Math.ceil(checkCooldownRemaining / 60_000);
+			notify.info(`Checked recently. Try again in ${minutes} min.`);
+			return;
+		}
+		checkingForUpdates = true;
+		try {
+			const versions = await rpcClient.modpack.getModpackVersions({
+				id,
+				gameVersion: '',
+				modLoader: ''
+			});
+			if (loadedModpackId !== id) return;
+			if (versionsChanged(modpackVersions, versions.versions ?? [])) {
+				modpackVersions = versions.versions ?? [];
+			}
+			lastCheckedAt = Date.now();
+		} catch (error) {
+			console.error('Failed to check for modpack updates:', error);
+		} finally {
+			checkingForUpdates = false;
+		}
+	}
+
+	function openModpackPage() {
+		const id = server.modpackId;
+		if (!id) return;
+		goto(resolve(`/modpacks?focus=${encodeURIComponent(id)}`));
 	}
 
 	// Pins the chosen version, the next start installs it
@@ -128,15 +270,25 @@
 		if (!canInstallModpackVersion) return;
 		updatingModpack = true;
 		try {
+			// Modrinth accepts the version number, others want the id. Empty means latest.
+			const selected = modpackVersions.find((v) => v.id === selectedModpackVersion);
+			const versionToSend =
+				!selectedModpackVersion
+					? ''
+					: modpack?.indexer === 'modrinth' && selected?.versionNumber
+						? selected.versionNumber
+						: selectedModpackVersion;
+
 			await rpcClient.server.updateServer(
 				create(UpdateServerRequestSchema, {
 					id: server.id,
 					modpackId: server.modpackId,
-					modpackVersionId: selectedModpackVersion
+					modpackVersionId: versionToSend
 				})
 			);
+			pendingVersion = versionToSend;
 			notify.success(
-				`Modpack set to ${modpackVersionLabel(selectedModpackVersion)}. Start the server to install it.`
+				`Modpack set to ${modpackVersionSummary}. Start the server to install it.`
 			);
 			onUpdate?.();
 		} catch (error) {
@@ -199,15 +351,17 @@
 	let formData = $state<UpdateServerRequest>(buildFormData());
 
 	function fieldDirty(key: string): boolean {
+		const modpackLocked = !!server.modpackId;
 		switch (key) {
 			case 'name':
 				return formData.name !== server.name;
 			case 'description':
 				return formData.description !== (server.description || '');
 			case 'mcVersion':
-				return formData.mcVersion !== server.mcVersion;
+				// The modpack owns this; user cannot change it
+				return !modpackLocked && formData.mcVersion !== server.mcVersion;
 			case 'modLoader':
-				return formData.modLoader !== server.modLoader;
+				return !modpackLocked && formData.modLoader !== server.modLoader;
 			case 'memory':
 				return formData.memory !== server.memory;
 			case 'memoryMin':
@@ -442,99 +596,176 @@
 			<Lock class="size-3.5 shrink-0 text-status-busy" />
 			Stop the server to change the version, loader, or image. Everything else applies on restart.
 		</p>
+	{:else if server.modpackId}
+		<p
+			class="flex shrink-0 items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+		>
+			<Lock class="size-3.5 shrink-0" />
+			Minecraft version and mod loader are set by the modpack. They are reapplied on every provision.
+		</p>
 	{/if}
 
 	<div class="min-h-0 flex-1 overflow-y-auto">
 		<div class="w-full space-y-7 px-2 py-2">
-			{#if server.modpackId && (loadingModpack || modpackVersions.length > 0 || server.modpackUpdateVersionId)}
+			{#if server.modpackId}
 				<section id="modpack" class="scroll-mt-4">
 					<h3 class="mb-2 text-sm font-medium">Modpack</h3>
-					<div
-						class="flex flex-col gap-4 rounded-xl border bg-card p-4 sm:flex-row sm:items-start sm:justify-between"
-					>
-						<div class="min-w-0">
-							<p class="truncate text-sm font-medium">{modpack?.name ?? 'Modpack'}</p>
-							{#if server.modpackVersionId}
-								<p class="mt-0.5 text-xs text-muted-foreground">
+					<div class="rounded-xl border bg-card p-4">
+						<!-- Top: identity and update status -->
+						<div class="space-y-1.5">
+							<div class="flex flex-wrap items-center gap-1.5">
+								<button
+									type="button"
+									class="-mx-1 truncate rounded px-1 text-left text-sm font-medium hover:bg-accent/40 disabled:opacity-50"
+									disabled={!modpack}
+									onclick={openModpackPage}
+									title={modpack ? `Open ${modpack.name} on the modpacks page` : 'Modpack'}
+								>
+									{modpack?.name ?? 'Modpack'}
+								</button>
+								{#if modpack?.websiteUrl}
+									<a
+										href={modpack.websiteUrl}
+										target="_blank"
+										rel="noopener noreferrer"
+										class="text-muted-foreground hover:text-foreground"
+										title="Open modpack source"
+									>
+										<ExternalLink class="size-3.5" />
+									</a>
+								{/if}
+							</div>
+							{#if server.modpackVersionId && modpackVersions.length > 0}
+								<p class="text-xs text-muted-foreground">
 									Installed {modpackVersionLabel(server.modpackVersionId)}
 								</p>
+							{:else if server.modpackVersionId}
+								<p class="text-xs text-muted-foreground">Installed</p>
+							{:else}
+								<p class="text-xs text-muted-foreground">Following the latest release</p>
 							{/if}
 							{#if server.modpackUpdateVersionId}
-								<p class="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-status-busy">
-									<CircleArrowUp class="size-3.5 shrink-0" />
-									<span>{server.modpackUpdateVersionName} is available</span>
-									{#if server.modpackUpdateFileDate}
-										<span class="text-muted-foreground">
-											· {formatDate(server.modpackUpdateFileDate)}
-										</span>
-									{/if}
+								<div class="flex flex-wrap items-center gap-2 pt-1">
+									<p class="flex flex-wrap items-center gap-1.5 text-xs text-status-busy">
+										<CircleArrowUp class="size-3.5 shrink-0" />
+										<span>{server.modpackUpdateVersionName} is available</span>
+										{#if server.modpackUpdateFileDate}
+											<span class="text-muted-foreground">
+												· {formatDate(server.modpackUpdateFileDate)}
+											</span>
+										{/if}
+									</p>
 									{#if modpackUpdatePending(server)}
-										<button
-											type="button"
-											class="text-muted-foreground underline-offset-2 hover:underline disabled:opacity-50"
-											disabled={ignoringUpdate}
+										<Button
+											size="sm"
+											variant="outline"
 											onclick={ignoreModpackUpdate}
+											disabled={ignoringUpdate}
 										>
+											{#if ignoringUpdate}
+												<Loader2 class="size-3.5 animate-spin" />
+											{:else}
+												<BellOff class="size-3.5" />
+											{/if}
 											Ignore
-										</button>
+										</Button>
 									{/if}
+								</div>
+							{/if}
+							{#if lastCheckedAt}
+								<p class="text-[11px] text-muted-foreground">
+									Last checked {formatDate(new Date(lastCheckedAt))}
 								</p>
 							{/if}
 						</div>
-						<div class="flex w-full flex-col gap-2 sm:w-72 sm:shrink-0">
-							{@render fieldLabel('modpackVersion', 'modpack_version', 'Version', !stopped)}
-							<Select
-								type="single"
-								value={selectedModpackVersion}
-								onValueChange={(value: string | undefined) =>
-									(selectedModpackVersion = value || '')}
-								disabled={loadingModpack ||
-									!stopped ||
-									updatingModpack ||
-									modpackVersions.length === 0}
-							>
-								<SelectTrigger id="modpack_version" class="h-9 w-full">
-									<span class="truncate">
-										{#if loadingModpack}
-											Loading versions...
-										{:else if selectedModpackVersion}
-											{modpackVersionLabel(selectedModpackVersion)}
-										{:else if modpackVersions.length === 0}
-											No versions published
-										{:else}
-											Select a version
-										{/if}
-									</span>
-								</SelectTrigger>
-								<SelectContent>
-									{#each modpackVersions as version (version.id)}
-										<SelectItem value={version.id}>
-											{version.displayName}
-											{#if version.releaseType && version.releaseType !== ReleaseType.RELEASE}
-												({enumLabel(ReleaseTypeSchema, version.releaseType)})
+
+						<!-- Divider -->
+						<div class="my-4 border-t"></div>
+
+						<!-- Bottom: version picker and actions -->
+						<div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:gap-4">
+							<div class="min-w-0 flex-1">
+								{@render fieldLabel('modpackVersion', 'modpack_version', 'Version', !stopped)}
+								<Select
+									type="single"
+									value={selectedModpackVersion}
+									onValueChange={(value: string | undefined) =>
+										(selectedModpackVersion = value || '')}
+									disabled={!stopped ||
+										updatingModpack ||
+										(loadingModpack && modpackVersions.length === 0)}
+								>
+									<SelectTrigger id="modpack_version" class="h-9 w-full">
+										<span class="truncate">
+											{#if loadingModpack && modpackVersions.length === 0}
+												Loading versions...
+											{:else if selectedModpackVersion}
+												{modpackVersionLabel(selectedModpackVersion)}
+											{:else if modpackVersions.length === 0}
+												No versions published
+											{:else}
+												Latest version
 											{/if}
-											{#if version.id === server.modpackVersionId}
-												· installed
-											{:else if version.id === server.modpackUpdateVersionId}
-												· newer
-											{/if}
-										</SelectItem>
-									{/each}
-								</SelectContent>
-							</Select>
-							<Button
-								size="sm"
-								onclick={installModpackVersion}
-								disabled={!canInstallModpackVersion}
-							>
-								{#if updatingModpack}
-									<Loader2 class="size-4 animate-spin" />
-								{:else}
-									<CircleArrowUp class="size-4" />
-								{/if}
-								Install version
-							</Button>
+										</span>
+									</SelectTrigger>
+									<SelectContent>
+										<SelectItem value="">Latest version</SelectItem>
+										{#each modpackVersions as version (version.id)}
+											<SelectItem value={version.id}>
+												{version.displayName}
+												{#if version.releaseType && version.releaseType !== ReleaseType.RELEASE}
+													({enumLabel(ReleaseTypeSchema, version.releaseType)})
+												{/if}
+												{#if version.id === server.modpackVersionId}
+													· installed
+												{:else if version.id === server.modpackUpdateVersionId}
+													· newer
+												{/if}
+											</SelectItem>
+										{/each}
+									</SelectContent>
+								</Select>
+							</div>
+							<div class="flex flex-wrap gap-2 sm:shrink-0">
+								<Button
+									size="sm"
+									variant="outline"
+									onclick={checkForUpdates}
+									disabled={checkingForUpdates || !stopped || checkOnCooldown}
+									title={checkOnCooldown
+										? 'Already checked recently'
+										: 'Check for new modpack versions'}
+								>
+									{#if checkingForUpdates}
+										<Loader2 class="size-4 animate-spin" />
+									{:else}
+										<RefreshCw class="size-4" />
+									{/if}
+									Check for updates
+								</Button>
+								<Button
+									size="sm"
+									onclick={installModpackVersion}
+									disabled={!canInstallModpackVersion}
+								>
+									{#if updatingModpack}
+										<Loader2 class="size-4 animate-spin" />
+									{:else}
+										<CircleArrowUp class="size-4" />
+									{/if}
+									Install version
+								</Button>
+							</div>
 						</div>
+
+						{#if pendingVersion}
+							<p
+								class="mt-3 flex items-center gap-1.5 rounded-md border border-status-busy/30 bg-status-busy/5 px-2.5 py-1.5 text-[11px] text-status-busy"
+							>
+								<CircleArrowUp class="size-3 shrink-0" />
+								<span>Start the server to install</span>
+							</p>
+						{/if}
 					</div>
 				</section>
 			{/if}
@@ -545,10 +776,10 @@
 					class="grid gap-x-4 gap-y-4 rounded-xl border bg-card p-4 sm:grid-cols-2 xl:grid-cols-3"
 				>
 					<div id="panel-mcVersion" class={ring('panel-mcVersion')}>
-						{@render fieldLabel('mcVersion', 'mc_version', 'Minecraft version', !stopped)}
+						{@render fieldLabel('mcVersion', 'mc_version', 'Minecraft version', !stopped || !!server.modpackId)}
 						<Select
 							type="single"
-							disabled={loadingOptions || !stopped}
+							disabled={loadingOptions || !stopped || !!server.modpackId}
 							value={formData.mcVersion}
 							onValueChange={(value: string | undefined) => (formData.mcVersion = value || '')}
 						>
@@ -563,13 +794,22 @@
 								{/if}
 							</SelectContent>
 						</Select>
+						{#if server.modpackId}
+							<p
+								class="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground"
+								title="The modpack determines the Minecraft version. It will be reapplied on the next provision."
+							>
+								<Lock class="size-3" />
+								Set by the modpack
+							</p>
+						{/if}
 					</div>
 
 					<div id="panel-modLoader" class={ring('panel-modLoader')}>
-						{@render fieldLabel('modLoader', 'mod_loader', 'Mod loader', !stopped)}
+						{@render fieldLabel('modLoader', 'mod_loader', 'Mod loader', !stopped || !!server.modpackId)}
 						<Select
 							type="single"
-							disabled={loadingOptions || !stopped}
+							disabled={loadingOptions || !stopped || !!server.modpackId}
 							value={selectableLoaders.find((l) => l.loader === formData.modLoader)?.name ?? ''}
 							onValueChange={(value: string) => {
 								const picked = selectableLoaders.find((l) => l.name === value);
@@ -587,6 +827,15 @@
 								{/if}
 							</SelectContent>
 						</Select>
+						{#if server.modpackId}
+							<p
+								class="mt-1.5 flex items-center gap-1.5 text-[11px] text-muted-foreground"
+								title="The modpack determines the mod loader. It will be reapplied on the next provision."
+							>
+								<Lock class="size-3" />
+								Set by the modpack
+							</p>
+						{/if}
 					</div>
 
 					<div id="panel-maxPlayers" class={ring('panel-maxPlayers')}>

@@ -789,6 +789,10 @@ func (s *ServerService) applyModpackSelection(ctx context.Context, server *v1.Se
 		return fmt.Errorf("unsupported modpack indexer %q", modpack.Indexer)
 	}
 	server.ModLoader = loader
+
+	// Snapshot the prior pin so we can flag a real version move for the provisioner
+	previousPin := currentPinnedVersion(serverConfig, modpack.Indexer)
+
 	if server.ModpackId != modpack.Id {
 		server.ModpackId = modpack.Id
 		clearModpackState(server)
@@ -828,10 +832,43 @@ func (s *ServerService) applyModpackSelection(ctx context.Context, server *v1.Se
 		return fmt.Errorf("unsupported modpack indexer %q", modpack.Indexer)
 	}
 
+	// Version actually moved (or pin state changed) — next provision is a clean reinstall
+	if modpackVersionMoved(previousPin, versionID, pinned) {
+		t := true
+		serverConfig.ForceProvision = &t
+	}
+
 	// Pack art becomes the server icon like an upload would
 	s.adoptModpackIcon(ctx, server, modpack)
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MODPACK_SELECT, metrics.Attrs{"modpack": modpack.Name}, "selected modpack %s", modpack.Name)
 	return nil
+}
+
+// Reads the previously pinned version for the pack's indexer, empty when unpinned
+func currentPinnedVersion(cfg *v1.ServerProperties, indexer string) string {
+	switch indexer {
+	case "fuego", "curseforge":
+		return strings.TrimSpace(strFromPtr(cfg.CfFileId))
+	case "modrinth":
+		return strings.TrimSpace(strFromPtr(cfg.ModrinthVersion))
+	}
+	return ""
+}
+
+// True when the pin state actually moves, so a no-op resave does not force reinstall
+func modpackVersionMoved(previousPin, requestedID string, nowPinned bool) bool {
+	if nowPinned {
+		return previousPin != requestedID
+	}
+	// Unpinning from a previous pin (or staying unpinned) is only a move if something was pinned
+	return previousPin != ""
+}
+
+func strFromPtr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // Forgets installed and advertised versions when the pack changes
