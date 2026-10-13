@@ -448,8 +448,6 @@
 			{:else}
 			<!-- Browse pane -->
 			<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
-			<!-- Browse pane -->
-			<div class="flex min-h-0 flex-col gap-3 overflow-hidden">
 				<div class="flex gap-1.5">
 					<button
 						type="button"
@@ -821,8 +819,7 @@
 					</div>
 				</div>
 			</div>
-		</div>
-			{/if}
+		{/if}
 	</div>
 	</DialogContent>
 </Dialog>
