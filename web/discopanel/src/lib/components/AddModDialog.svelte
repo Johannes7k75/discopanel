@@ -40,6 +40,7 @@
 	import { enumLabel } from '$lib/proto-meta';
 	import { formatDate } from '$lib/utils/time';
 	import type { Timestamp } from '@bufbuild/protobuf/wkt';
+	import { untrack } from 'svelte';
 
 	interface Props {
 		open: boolean;
@@ -113,10 +114,13 @@
 	);
 	let serverLoaderName = $derived(loaderNameForServer(server.modLoader));
 
-	// Pre-populate the first page when the dialog opens
+	// Pre-populate the first page when the dialog opens. The runSearch
+	// call reads the server prop, so we untrack it: the parent page
+	// polls getServer every 5s and we don't want that to refire the
+	// search and clobber whatever the user is browsing.
 	$effect(() => {
 		if (open) {
-			runSearch();
+			untrack(() => runSearch());
 		} else {
 			// Reset on close
 			results = [];
