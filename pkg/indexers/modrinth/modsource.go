@@ -87,7 +87,7 @@ func (m *ModrinthIndexer) projectCandidate(ctx context.Context, projectID string
 	}
 	var deps []string
 	for _, d := range pick.Dependencies {
-		if d.DependencyType == "required" && d.ProjectID != nil && *d.ProjectID != "" {
+		if (d.DependencyType == "required" || d.DependencyType == "") && d.ProjectID != nil && *d.ProjectID != "" {
 			deps = append(deps, *d.ProjectID)
 		}
 	}

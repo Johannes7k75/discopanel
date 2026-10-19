@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -376,27 +377,22 @@ func (s *ModService) ImportUploadedMod(ctx context.Context, req *connect.Request
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("upload session not found or not completed"))
 	}
 
-	// Fingerprint the jar before we move it so we can try to adopt a known
-	// project (Prism's EnsureMetadataTask silent path). On hit, the mod
-	// joins the standard update check on next refresh.
-	origin, _ := s.fingerprintAndAdopt(ctx, server, tempPath, originalFilename)
+	// Uploaded jars are manual installs. Adoption is available only through
+	// the explicit EnsureModMetadata flow.
+	origin := ModOrigin{Source: v1.ModSource_MOD_SOURCE_MANUAL}
 
 	// Upload wins over enabled jars declaring the same mod id
 	mod, superseded, err := s.placeModWithOrigin(ctx, server, tempPath, originalFilename, true, origin, metrics.Attrs{"file": originalFilename, "source": origin.Source.String()})
 	if err != nil {
 		return nil, err
 	}
-	if origin.Source == v1.ModSource_MOD_SOURCE_CURSEFORGE || origin.Source == v1.ModSource_MOD_SOURCE_MODRINTH {
-		s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_METADATA_ADOPTED,
-			metrics.Attrs{"file": originalFilename, "source": origin.Source.String()},
-			"identified %s as %s project %s", originalFilename, origin.Source.String(), origin.ProjectID)
-	}
+	// If a jar with this filename replaced a previously indexed mod, remove
+	// only its stale tracking metadata after placement succeeded. Never erase
+	// metadata on a failed upload/placement.
+	s.removeMetadata(server, originalFilename)
 	s.uploadManager.CleanupSession(msg.UploadSessionId)
 
 	msg2 := "Mod uploaded successfully"
-	if origin.Source == v1.ModSource_MOD_SOURCE_CURSEFORGE || origin.Source == v1.ModSource_MOD_SOURCE_MODRINTH {
-		msg2 = "Mod uploaded and identified as " + origin.Platform + " project " + origin.ProjectID
-	}
 	return connect.NewResponse(&v1.ImportUploadedModResponse{
 		Mod:        mod,
 		Message:    msg2,
@@ -473,17 +469,27 @@ func (s *ModService) placeModWithOrigin(ctx context.Context, server *v1.Server, 
 
 	// Persist the indexer metadata next to the jar before recording the
 	// activity, so a partial write here never leaves a tombstone.
-	s.writeMetadata(server, name, origin)
-
-	// When the caller did not supply a hash (e.g. a manual upload that
-	// adoption already fingerprinted, or the InstallMod path), compute
-	// one now so update checks can diff without re-downloading.
-	if origin.Hash == "" {
-		if sha1, err := utils.SHA1File(modPath); err == nil {
-			origin.Hash = sha1
-			origin.HashAlgo = "sha1"
+	// (Re-)compute the hash from the actual file using the platform's
+	// canonical algo: CurseForge's update endpoint only accepts
+	// murmur2 fingerprints, so the .pw.toml must store murmur2 even
+	// when the indexer response (BestHash) handed us a sha1.
+	switch origin.Platform {
+	case "curseforge":
+		if fp, err := utils.CFFingerprintFile(modPath); err == nil {
+			origin.Hash = strconv.FormatUint(uint64(fp), 10)
+			origin.HashAlgo = "murmur2"
+		} else {
+			s.log.Warn("Failed to compute CurseForge fingerprint for %s: %v", name, err)
+		}
+	default:
+		if origin.Hash == "" {
+			if sha1, err := utils.SHA1File(modPath); err == nil {
+				origin.Hash = sha1
+				origin.HashAlgo = "sha1"
+			}
 		}
 	}
+	s.writeMetadata(server, name, origin)
 
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_INSTALL, attrs, "installed mod %s", name)
 
@@ -506,7 +512,9 @@ func (s *ModService) placeModWithOrigin(ctx context.Context, server *v1.Server, 
 	applyOriginToMod(mod, origin)
 	// Re-fetch metadata from the .pw.toml so the row reflects the on-disk
 	// truth (in particular SourceSlug).
-	adoptFromMetadata(server, name, mod)
+	if origin.Source != v1.ModSource_MOD_SOURCE_MANUAL {
+		adoptFromMetadata(server, name, mod)
+	}
 	if enabled {
 		// Fresh enabled jar clears any stored toggle for the name. We
 		// then immediately re-insert the row with the full source info
@@ -548,6 +556,11 @@ func (s *ModService) disableSupersededMods(ctx context.Context, server *v1.Serve
 			return disabled, fmt.Errorf("%s could not be disabled: %w", name, err)
 		}
 		mod := modFromFile(server.Id, modsDir+"_disabled", name, false, info)
+		// Re-read the .pw.toml so the disabled row keeps its source
+		// (Modrinth / CurseForge) instead of being persisted as
+		// UNSPECIFIED — otherwise the UI shows the disabled mod as
+		// "Unknown" provider.
+		adoptFromMetadata(server, name, mod)
 		if err := s.store.SaveModChoice(ctx, mod); err != nil {
 			return disabled, fmt.Errorf("saving the choice for %s failed: %w", name, err)
 		}

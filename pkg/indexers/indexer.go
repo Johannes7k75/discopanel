@@ -106,6 +106,11 @@ type ModIndexer interface {
 	MatchFingerprints(ctx context.Context, hashes []string, algo string) ([]ModMatch, error)
 }
 
+// ModVersionGetter optionally fetches one selected version without enumerating a project's history.
+type ModVersionGetter interface {
+	GetModVersion(ctx context.Context, projectID, versionID string) (*ModVersion, error)
+}
+
 // Creates a ModpackIndexer from an API key and user agent
 type IndexerFactory func(apiKey string, userAgent string) ModpackIndexer
 

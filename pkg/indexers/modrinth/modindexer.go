@@ -79,6 +79,22 @@ func (m *ModrinthIndexer) GetModVersions(ctx context.Context, projectID, gameVer
 	return out, nil
 }
 
+// GetModVersion fetches one version directly, avoiding a full project-history request.
+func (m *ModrinthIndexer) GetModVersion(ctx context.Context, projectID, versionID string) (*indexers.ModVersion, error) {
+	if m == nil || m.client == nil {
+		return nil, fmt.Errorf("modrinth client not initialized")
+	}
+	v, err := m.client.GetVersion(ctx, versionID)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil || v.ID == "" || v.ProjectID != projectID {
+		return nil, nil
+	}
+	n := modrinthVersionToModVersion(v)
+	return &n, nil
+}
+
 // LatestVersionForHash asks Modrinth for the latest version matching a single file hash.
 // algo must be "sha1" or "sha512"; empty defaults to sha1.
 func (m *ModrinthIndexer) LatestVersionForHash(ctx context.Context, hash, algo, gameVersion, loader string) (*indexers.ModVersion, error) {
@@ -89,9 +105,9 @@ func (m *ModrinthIndexer) LatestVersionForHash(ctx context.Context, hash, algo, 
 		algo = "sha1"
 	}
 	body := map[string]any{
-		"hashes":     []string{hash},
-		"algorithm":  algo,
-		"loaders":    []string{},
+		"hashes":        []string{hash},
+		"algorithm":     algo,
+		"loaders":       []string{},
 		"game_versions": []string{},
 		"version_types": []string{"release"},
 	}
@@ -221,7 +237,7 @@ func modrinthDetailsToSearchResult(p *ProjectDetails) indexers.ModSearchResult {
 func modrinthVersionToModVersion(v *Version) indexers.ModVersion {
 	deps := make([]string, 0, len(v.Dependencies))
 	for _, d := range v.Dependencies {
-		if d.ProjectID != nil {
+		if (d.DependencyType == "required" || d.DependencyType == "") && d.ProjectID != nil {
 			deps = append(deps, *d.ProjectID)
 		}
 	}

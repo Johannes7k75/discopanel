@@ -13,6 +13,19 @@
 	let { onExpand }: Props = $props();
 	let expanded = $state(false);
 
+	// Auto-dismiss the toast a few seconds after the last install settles.
+	// Failed installs still auto-dismiss; the user can keep the toast
+	// around by opening the dialog (which cancels the timer via the
+	// $effect re-run when active flips back to true).
+	const AUTO_DISMISS_MS = 5000;
+
+	$effect(() => {
+		if (modInstall.active) return;
+		if (modInstall.total === 0) return;
+		const timer = setTimeout(() => modInstall.reset(), AUTO_DISMISS_MS);
+		return () => clearTimeout(timer);
+	});
+
 	function dismiss() {
 		// The store keeps its items so the activity ledger / onInstalled
 		// flow still runs; we just stop showing the toast.
@@ -22,7 +35,7 @@
 
 {#if modInstall.active || modInstall.total > 0}
 	<div
-		class="pointer-events-auto fixed bottom-4 right-4 z-50 w-80 overflow-hidden rounded-lg border bg-card shadow-lg"
+		class="pointer-events-auto fixed right-4 bottom-[calc(1.75rem+env(safe-area-inset-bottom,0px)+1rem)] z-50 w-80 overflow-hidden rounded-lg border bg-card shadow-lg"
 	>
 		<div class="flex items-center gap-3 p-3">
 			{#if modInstall.active}
@@ -86,7 +99,7 @@
 				{#each modInstall.items as item (item.projectId)}
 					<div class="flex items-center gap-2 px-1.5 py-0.5">
 						{#if item.status === 'installing'}
-							<Loader2 class="size-3 shrink-0 animate-spin text-status-busy" />
+							<Loader2 class="block size-3 shrink-0 animate-spin text-status-busy" />
 						{:else if item.status === 'done'}
 							<CheckCircle2 class="size-3 shrink-0 text-status-ok" />
 						{:else if item.status === 'failed'}

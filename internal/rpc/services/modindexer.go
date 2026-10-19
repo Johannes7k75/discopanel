@@ -5,17 +5,21 @@ package services
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
 	"github.com/discohaus/discopanel/internal/metrics"
+	"github.com/discohaus/discopanel/internal/provisioner"
 	"github.com/discohaus/discopanel/pkg/indexers"
 	"github.com/discohaus/discopanel/pkg/minecraft"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
+	"github.com/discohaus/discopanel/pkg/utils"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -44,6 +48,22 @@ var errUnknownIndexer = &indexerError{msg: "unknown or unsupported mod indexer"}
 type indexerError struct{ msg string }
 
 func (e *indexerError) Error() string { return e.msg }
+
+// loaderNameForServer maps a ModLoader enum onto the indexer's loader
+// facet name. Empty string means "no preference" for the indexer.
+func loaderNameForServer(loader v1.ModLoader) string {
+	switch loader {
+	case v1.ModLoader_MOD_LOADER_FORGE:
+		return "forge"
+	case v1.ModLoader_MOD_LOADER_FABRIC:
+		return "fabric"
+	case v1.ModLoader_MOD_LOADER_QUILT:
+		return "quilt"
+	case v1.ModLoader_MOD_LOADER_NEOFORGE:
+		return "neoforge"
+	}
+	return ""
+}
 
 // SearchMods returns one page of project hits from a single indexer.
 func (s *ModService) SearchMods(ctx context.Context, req *connect.Request[v1.SearchModsRequest]) (*connect.Response[v1.SearchModsResponse], error) {
@@ -124,6 +144,47 @@ func (s *ModService) GetProject(ctx context.Context, req *connect.Request[v1.Get
 
 var errMissingProjectId = &indexerError{msg: "project_id is required"}
 
+// resolveModVersion prefers a provider's single-version capability and falls back to listing history.
+func resolveModVersion(ctx context.Context, idx indexers.ModIndexer, projectID, versionID string) (*indexers.ModVersion, error) {
+	if direct, ok := idx.(indexers.ModVersionGetter); ok {
+		return direct.GetModVersion(ctx, projectID, versionID)
+	}
+	versions, err := idx.GetModVersions(ctx, projectID, "", "")
+	if err != nil {
+		return nil, err
+	}
+	for i := range versions {
+		if versions[i].VersionID == versionID {
+			return &versions[i], nil
+		}
+	}
+	return nil, nil
+}
+
+func isStableRelease(release string) bool {
+	switch strings.ToLower(strings.TrimSpace(release)) {
+	case "release":
+		return true
+	default:
+		return false
+	}
+}
+
+// indexerPlatform maps a ModIndexer onto the platform name used in
+// the .pw.toml format ("curseforge" / "modrinth"). indexers.ModIndexerName
+// returns "fuego" for CurseForge, but the packwiz-style renderer and
+// parser only understand "curseforge" — so we translate at the
+// boundary that feeds the metadata file.
+func indexerPlatform(idx v1.ModIndexer) string {
+	switch idx {
+	case v1.ModIndexer_MOD_INDEXER_CURSEFORGE:
+		return "curseforge"
+	case v1.ModIndexer_MOD_INDEXER_MODRINTH:
+		return "modrinth"
+	}
+	return ""
+}
+
 // InstallModFromIndexer downloads a known project + version and installs
 // it in one round trip, fully populating the source-tracking fields.
 func (s *ModService) InstallModFromIndexer(ctx context.Context, req *connect.Request[v1.InstallModFromIndexerRequest]) (*connect.Response[v1.InstallModResponse], error) {
@@ -139,16 +200,9 @@ func (s *ModService) InstallModFromIndexer(ctx context.Context, req *connect.Req
 	if err != nil {
 		return nil, err
 	}
-	versions, err := idx.GetModVersions(ctx, msg.ProjectId, "", "")
+	match, err := resolveModVersion(ctx, idx, msg.ProjectId, msg.VersionId)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, err)
-	}
-	var match *indexers.ModVersion
-	for i := range versions {
-		if versions[i].VersionID == msg.VersionId {
-			match = &versions[i]
-			break
-		}
 	}
 	if match == nil {
 		return nil, connect.NewError(connect.CodeNotFound, &indexerError{msg: "version not found"})
@@ -166,20 +220,44 @@ func (s *ModService) InstallModFromIndexer(ctx context.Context, req *connect.Req
 	}
 	defer os.RemoveAll(stage)
 	jarPath := stage + "/" + match.FileName
+
+	// Run the jar download and the project lookup in parallel. The
+	// project lookup is needed only to derive the .pw.toml slug +
+	// display name; failing it just falls back to the file name
+	// slug. Doing the two concurrently keeps the install latency at
+	// max(download, lookup) instead of download + lookup, which
+	// matters for CurseForge where the project endpoint can be slow.
+	type projectResult struct {
+		slug        string
+		displayName string
+	}
+	projectCh := make(chan projectResult, 1)
+	go func() {
+		project, perr := idx.GetMod(ctx, msg.ProjectId)
+		if perr != nil || project == nil {
+			projectCh <- projectResult{}
+			return
+		}
+		projectCh <- projectResult{slug: project.Slug, displayName: project.Title}
+	}()
+
 	if err := s.downloadModJar(ctx, match.DownloadURL, match.Hash, match.HashAlgo, jarPath, match.FileName); err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, err)
 	}
+	project := <-projectCh
 
 	origin := ModOrigin{
-		Source:     sourceForPlatform(indexers.ModIndexerName(msg.Indexer)),
-		Platform:   indexers.ModIndexerName(msg.Indexer),
-		ProjectID:  msg.ProjectId,
-		VersionID:  match.VersionID,
-		Hash:       match.Hash,
-		HashAlgo:   match.HashAlgo,
-		URL:        match.DownloadURL,
-		MCVersions: match.GameVersions,
-		Loaders:    match.Loaders,
+		Source:      sourceForPlatform(indexers.ModIndexerName(msg.Indexer)),
+		Platform:    indexerPlatform(msg.Indexer),
+		ProjectID:   msg.ProjectId,
+		Slug:        project.slug,
+		DisplayName: project.displayName,
+		VersionID:   match.VersionID,
+		Hash:        match.Hash,
+		HashAlgo:    match.HashAlgo,
+		URL:         match.DownloadURL,
+		MCVersions:  match.GameVersions,
+		Loaders:     match.Loaders,
 	}
 	mod, superseded, err := s.placeModWithOrigin(ctx, server, jarPath, match.FileName, false, origin, metrics.Attrs{
 		"file":     match.FileName,
@@ -247,6 +325,12 @@ func (s *ModService) CheckModUpdates(ctx context.Context, req *connect.Request[v
 			continue
 		}
 		if !ok || update == nil {
+			// Stale cache from a previous check no longer reflects a
+			// real update: clear the cached advertisement so the
+			// row stops showing the up arrow.
+			if m.Update != nil && !msg.DryRun {
+				s.writeModUpdate(server, m.FileName, m, nil)
+			}
 			continue
 		}
 		m.Update = update
@@ -254,6 +338,10 @@ func (s *ModService) CheckModUpdates(ctx context.Context, req *connect.Request[v
 			s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_UPDATE_AVAILABLE,
 				metrics.Attrs{"file": m.FileName, "from": m.Version, "to": update.LatestVersion},
 				"update available for %s: %s -> %s", m.FileName, m.Version, update.LatestVersion)
+			// Stamp the advertisement onto the .pw.toml so the
+			// "Update mod" button can download the new jar without
+			// a second indexer round trip.
+			s.writeModUpdate(server, m.FileName, m, update)
 		}
 		updates = append(updates, m)
 	}
@@ -261,7 +349,9 @@ func (s *ModService) CheckModUpdates(ctx context.Context, req *connect.Request[v
 }
 
 // checkOneModUpdate queries the appropriate indexer for a newer mod file.
-// Returns (update, true, nil) when one is found.
+// Returns (update, true, nil) when one is found. The server's MC version
+// and loader are forwarded so the indexer only counts updates that
+// actually target this server.
 func (s *ModService) checkOneModUpdate(
 	ctx context.Context,
 	server *v1.Server,
@@ -270,19 +360,19 @@ func (s *ModService) checkOneModUpdate(
 	mrOK bool,
 	cf indexers.ModIndexer,
 ) (*v1.ModUpdate, bool, error) {
-	mc, _ := minecraft.ResolveDialects(server.ModLoader, server.DataPath, minecraft.GetModsPath(server.DataPath, server.ModLoader)), 0
-	_ = mc
+	mc := server.GetMcVersion()
+	loader := loaderNameForServer(server.GetModLoader())
 	switch m.ModSource {
 	case v1.ModSource_MOD_SOURCE_MODRINTH:
 		if !mrOK {
 			return nil, false, nil
 		}
-		return s.checkModrinthUpdate(ctx, mr, m)
+		return s.checkModrinthUpdate(ctx, mr, m, mc, loader)
 	case v1.ModSource_MOD_SOURCE_CURSEFORGE:
 		if cf == nil {
 			return nil, false, nil
 		}
-		return s.checkCurseForgeUpdate(ctx, cf, m)
+		return s.checkCurseForgeUpdate(ctx, cf, m, mc, loader)
 	}
 	return nil, false, nil
 }
@@ -291,6 +381,7 @@ func (s *ModService) checkModrinthUpdate(
 	ctx context.Context,
 	idx indexers.ModIndexer,
 	m *v1.Mod,
+	mcVersion, loader string,
 ) (*v1.ModUpdate, bool, error) {
 	algo := "sha1"
 	if m.SourceHashAlgo == "sha512" {
@@ -299,23 +390,37 @@ func (s *ModService) checkModrinthUpdate(
 	if m.SourceHash == "" {
 		return nil, false, nil
 	}
-	latest, err := idx.LatestVersionForHash(ctx, m.SourceHash, algo, "", "")
+	latest, err := idx.LatestVersionForHash(ctx, m.SourceHash, algo, mcVersion, loader)
 	if err != nil {
 		return nil, false, err
 	}
 	if latest == nil {
 		return nil, false, nil
 	}
+	// Authoritative "already up to date" check: the version id is
+	// unique per release on both platforms, so an id match is
+	// enough. The hash comparison below stays as a fast path /
+	// guard for the rare case where the same file is re-uploaded
+	// under a new version id.
+	if m.SourceVersionId != "" && latest.VersionID == m.SourceVersionId {
+		return nil, false, nil
+	}
 	if latest.Hash == m.SourceHash {
 		return nil, false, nil
 	}
+	// Modrinth already filters to version_types=release on the wire, but
+	// a stray beta/alpha slip-through must not be advertised.
+	if latest.ReleaseType != "" && latest.ReleaseType != "release" {
+		return nil, false, nil
+	}
 	return &v1.ModUpdate{
-		FileName:         m.FileName,
-		LatestVersion:    latest.VersionNum,
-		LatestVersionId:  latest.VersionID,
-		DownloadUrl:      latest.DownloadURL,
-		LatestHash:       latest.Hash,
-		LatestHashAlgo:   latest.HashAlgo,
+		FileName:          m.FileName,
+		LatestVersion:     latest.VersionNum,
+		LatestVersionId:   latest.VersionID,
+		LatestFileName:    latest.FileName,
+		DownloadUrl:       latest.DownloadURL,
+		LatestHash:        latest.Hash,
+		LatestHashAlgo:    latest.HashAlgo,
 		LatestDisplayName: latest.DisplayName,
 	}, true, nil
 }
@@ -324,27 +429,41 @@ func (s *ModService) checkCurseForgeUpdate(
 	ctx context.Context,
 	idx indexers.ModIndexer,
 	m *v1.Mod,
+	mcVersion, loader string,
 ) (*v1.ModUpdate, bool, error) {
 	if m.SourceHash == "" {
 		return nil, false, nil
 	}
-	latest, err := idx.LatestVersionForHash(ctx, m.SourceHash, "murmur2", "", "")
+	latest, err := idx.LatestVersionForHash(ctx, m.SourceHash, "murmur2", mcVersion, loader)
 	if err != nil {
 		return nil, false, err
 	}
 	if latest == nil {
 		return nil, false, nil
 	}
-	if latest.Hash == m.SourceHash {
+	// Authoritative "already up to date" check: the CurseForge
+	// version id is the file id, unique per upload. The hash
+	// comparison is intentionally NOT used here — the latest entry
+	// reports the file's sha1 (via BestHash) while m.SourceHash is
+	// the murmur2 fingerprint we store, and they are never
+	// equal-by-value even when the user is already on that build.
+	if m.SourceVersionId != "" && latest.VersionID == m.SourceVersionId {
+		return nil, false, nil
+	}
+	// CurseForge returns release type as a stringified int (1 release,
+	// 2 beta, 3 alpha). We never advertise a beta or alpha as an
+	// available update.
+	if !isStableRelease(latest.ReleaseType) {
 		return nil, false, nil
 	}
 	return &v1.ModUpdate{
-		FileName:         m.FileName,
-		LatestVersion:    latest.VersionNum,
-		LatestVersionId:  latest.VersionID,
-		DownloadUrl:      latest.DownloadURL,
-		LatestHash:       latest.Hash,
-		LatestHashAlgo:   latest.HashAlgo,
+		FileName:          m.FileName,
+		LatestVersion:     latest.VersionNum,
+		LatestVersionId:   latest.VersionID,
+		LatestFileName:    latest.FileName,
+		DownloadUrl:       latest.DownloadURL,
+		LatestHash:        latest.Hash,
+		LatestHashAlgo:    latest.HashAlgo,
 		LatestDisplayName: latest.DisplayName,
 	}, true, nil
 }
@@ -365,9 +484,14 @@ func (s *ModService) ApplyModUpdates(ctx context.Context, req *connect.Request[v
 	listed := make(map[string]bool, len(scanned))
 	for _, m := range scanned {
 		listed[m.FileName] = true
+		// Re-hydrate the cached update advertisement from the
+		// .pw.toml. Without this every scanned mod has Update == nil
+		// and the loop below immediately fails every requested file.
+		adoptFromMetadata(server, m.FileName, m)
 	}
 	for _, m := range scanModDir(msg.ServerId, modsDir+"_disabled", server.ModLoader, false) {
 		if !listed[m.FileName] {
+			adoptFromMetadata(server, m.FileName, m)
 			scanned = append(scanned, m)
 		}
 	}
@@ -401,47 +525,122 @@ func (s *ModService) ApplyModUpdates(ctx context.Context, req *connect.Request[v
 }
 
 // applyOneModUpdate downloads the new file, validates the hash, and
-// replaces the existing jar in place. The .pw.toml and DB row are
-// refreshed to point at the new version.
+// places it at the new version's file name. The previous jar (under
+// the old file name) is removed so the mods folder holds exactly one
+// copy. The .pw.toml is refreshed to point at the new version.
 func (s *ModService) applyOneModUpdate(ctx context.Context, server *v1.Server, m *v1.Mod) error {
 	upd := m.Update
+	displayName := m.DisplayName
+	if m.SourceSlug != "" {
+		if metadata, err := provisioner.ReadModMetadata(server.DataPath, m.SourceSlug); err == nil && metadata != nil && metadata.DisplayName != "" {
+			displayName = metadata.DisplayName
+		}
+	}
 	if upd.DownloadUrl == "" {
 		return &indexerError{msg: "no download url in update"}
+	}
+	newFileName := upd.LatestFileName
+	if newFileName == "" {
+		// Older .pw.toml files written before latest-file-name
+		// landed in the schema don't carry the new jar's file name.
+		// Fall back to the current file name so the upgrade still
+		// applies, just without a rename.
+		newFileName = m.FileName
 	}
 	stage, err := os.MkdirTemp(s.config.Storage.TempDir, "mod-update-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(stage)
-	dest := stage + "/" + m.FileName
-	if err := s.prov.DownloadMod(ctx, upd.DownloadUrl, dest, upd.LatestHash, upd.LatestHashAlgo, m.FileName); err != nil {
+	dest := stage + "/" + newFileName
+	if err := s.prov.DownloadMod(ctx, upd.DownloadUrl, dest, upd.LatestHash, upd.LatestHashAlgo, newFileName); err != nil {
 		return err
 	}
+	storedHash, storedHashAlgo := upd.LatestHash, upd.LatestHashAlgo
+	if m.ModSource == v1.ModSource_MOD_SOURCE_CURSEFORGE {
+		fp, err := utils.CFFingerprintFile(dest)
+		if err != nil {
+			return fmt.Errorf("compute CurseForge fingerprint for downloaded update: %w", err)
+		}
+		storedHash, storedHashAlgo = strconv.FormatUint(uint64(fp), 10), "murmur2"
+	}
 	modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader)
-	if err := os.Rename(dest, modsDir+"/"+m.FileName); err != nil {
+	targetDir := modsDir
+	if !m.Enabled {
+		targetDir += "_disabled"
+	}
+	modPath := filepath.Join(targetDir, newFileName)
+	if err := os.Rename(dest, modPath); err != nil {
 		// Cross-device move: copy + remove
-		if copyErr := copyFileReplace(modsDir+"/"+m.FileName, dest); copyErr != nil {
+		if copyErr := copyFileReplace(modPath, dest); copyErr != nil {
 			return copyErr
 		}
 	}
-	// Refresh origin / hash in the packwiz file (slug stays the same).
-	origin := ModOrigin{
-		Source:    m.ModSource,
-		Platform:  hashAlgoPlatform(upd.LatestHashAlgo),
-		ProjectID: m.SourceProjectId,
-		VersionID: upd.LatestVersionId,
-		Hash:      upd.LatestHash,
-		HashAlgo:  upd.LatestHashAlgo,
-		URL:       upd.DownloadUrl,
+	oldFileName := m.FileName
+	oldID := m.Id
+	if newFileName != oldFileName {
+		for _, dir := range []string{modsDir, modsDir + "_disabled"} {
+			oldPath := filepath.Join(dir, oldFileName)
+			if err := os.Remove(oldPath); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove replaced mod %s: %w", oldPath, err)
+			}
+		}
 	}
-	s.writeMetadata(server, m.FileName, origin)
-	// Reset the mod row to a clean enabled state under the new file.
-	if err := s.store.DeleteMod(ctx, m.Id); err != nil {
-		s.log.Debug("Could not clear old mod row %s: %v", m.Id, err)
+	// Refresh origin / hash in the packwiz file. The project slug is
+	// carried over from the mod row so the .pw.toml migrates to the
+	// indexer's project name the first time an update is applied
+	// through the bulk-update flow. The platform follows the mod's
+	// existing source — not the update's hash algo, which is the
+	// new version's hash (sha1 for CurseForge via BestHash) and
+	// would otherwise re-flip a CurseForge mod to the modrinth
+	// [update.modrinth] shape on every apply.
+	origin := ModOrigin{
+		Source:      m.ModSource,
+		Platform:    platformFromSource(m.ModSource),
+		Slug:        m.SourceSlug,
+		DisplayName: displayName,
+		ProjectID:   m.SourceProjectId,
+		VersionID:   upd.LatestVersionId,
+		Hash:        storedHash,
+		HashAlgo:    storedHashAlgo,
+		URL:         upd.DownloadUrl,
+	}
+	s.writeMetadata(server, newFileName, origin)
+	info, err := os.Stat(modPath)
+	if err != nil {
+		return err
+	}
+	fresh := modFromFile(server.Id, targetDir, newFileName, m.Enabled, info)
+	applyOriginToMod(fresh, origin)
+	if fresh.Version == "" {
+		fresh.Version = upd.LatestVersion
+	}
+	m.FileSize = fresh.FileSize
+	m.UploadedAt = fresh.UploadedAt
+	// Keep the project title from the existing metadata/mod row. The new
+	// jar's filename is not a replacement for the project's friendly name.
+	m.DisplayName = displayName
+	m.ModId = fresh.ModId
+	m.Enabled = fresh.Enabled
+	// Drop the cached update advertisement: we just consumed it.
+	m.FileName = newFileName
+	m.Id = modEntryID(server.Id, newFileName)
+	m.Version = upd.LatestVersion
+	m.SourceVersionId = upd.LatestVersionId
+	m.SourceHash = storedHash
+	m.SourceHashAlgo = storedHashAlgo
+	m.SourceUrl = upd.DownloadUrl
+	m.Update = nil
+	s.writeModUpdate(server, newFileName, m, nil)
+	// The mod id is derived from the file name, so reset the row
+	// keyed by the old id; a fresh row will appear on the next
+	// ListMods when the new jar is scanned.
+	if err := s.store.DeleteMod(ctx, oldID); err != nil {
+		s.log.Debug("Could not clear old mod row %s: %v", oldID, err)
 	}
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_UPDATED,
-		metrics.Attrs{"file": m.FileName, "to": upd.LatestVersion},
-		"updated %s to %s", m.FileName, upd.LatestVersion)
+		metrics.Attrs{"file": newFileName, "from": oldFileName, "to": upd.LatestVersion},
+		"updated %s to %s", oldFileName, upd.LatestVersion)
 	return nil
 }
 
@@ -576,9 +775,9 @@ func (s *ModService) finalizeEnsure(
 	applyOriginToMod(mod, origin)
 	adoptFromMetadata(server, fileName, mod)
 	return connect.NewResponse(&v1.EnsureModMetadataResponse{
-		Mod:           mod,
-		Adopted:       adopted,
-		Message:       adoptMessage(adopted, origin),
+		Mod:            mod,
+		Adopted:        adopted,
+		Message:        adoptMessage(adopted, origin),
 		MatchedIndexer: matched,
 	}), nil
 }
@@ -590,7 +789,8 @@ func adoptMessage(adopted bool, o ModOrigin) string {
 	return "identified as " + o.Platform + " project " + o.ProjectID
 }
 
-// DismissModUpdate toggles the per-mod update ignore flag.
+// DismissModUpdate toggles the per-mod update ignore flag and stamps
+// the new value onto the .pw.toml so the choice survives a reload.
 func (s *ModService) DismissModUpdate(ctx context.Context, req *connect.Request[v1.DismissModUpdateRequest]) (*connect.Response[v1.DismissModUpdateResponse], error) {
 	msg := req.Msg
 	server, err := getServer(ctx, s.store, msg.ServerId)
@@ -612,12 +812,14 @@ func (s *ModService) DismissModUpdate(ctx context.Context, req *connect.Request[
 	} else {
 		mod.Update.Ignored = !msg.Restore
 	}
+	s.writeModUpdate(server, name, mod, mod.Update)
 	return connect.NewResponse(&v1.DismissModUpdateResponse{Mod: mod}), nil
 }
 
 // ChangeModVersion swaps a mod on disk for a different version of the
-// same project. The file name stays the same so the rest of the
-// server (proxy, agent, dashboards) keeps working.
+// same project. The jar moves to the new version's file name, the
+// old jar is parked in <mods>_disabled, and the .pw.toml is rewritten
+// under the indexer's project slug.
 func (s *ModService) ChangeModVersion(ctx context.Context, req *connect.Request[v1.ChangeModVersionRequest]) (*connect.Response[v1.ChangeModVersionResponse], error) {
 	msg := req.Msg
 	if msg.FileName == "" || msg.ProjectId == "" || msg.VersionId == "" {
@@ -636,19 +838,15 @@ func (s *ModService) ChangeModVersion(ctx context.Context, req *connect.Request[
 		return nil, err
 	}
 	// Look up the version on the indexer so we can download the right jar.
-	versions, err := idx.GetModVersions(ctx, msg.ProjectId, "", "")
+	match, err := resolveModVersion(ctx, idx, msg.ProjectId, msg.VersionId)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, err)
 	}
-	var match *indexers.ModVersion
-	for i := range versions {
-		if versions[i].VersionID == msg.VersionId {
-			match = &versions[i]
-			break
-		}
-	}
 	if match == nil {
 		return nil, connect.NewError(connect.CodeNotFound, &indexerError{msg: "version not found"})
+	}
+	if match.FileName == "" {
+		return nil, connect.NewError(connect.CodeFailedPrecondition, &indexerError{msg: "selected version has no file name"})
 	}
 	if match.DownloadURL == "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition, &indexerError{msg: "selected version has no download url"})
@@ -658,23 +856,39 @@ func (s *ModService) ChangeModVersion(ctx context.Context, req *connect.Request[
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	defer os.RemoveAll(stage)
-	dest := stage + "/" + msg.FileName
-	if err := s.prov.DownloadMod(ctx, match.DownloadURL, dest, match.Hash, match.HashAlgo, msg.FileName); err != nil {
+	// The new jar lives under the new version's file name so the
+	// .pw.toml's `name` / `filename` fields and the file on disk
+	// agree on the same version.
+	dest := stage + "/" + match.FileName
+	if err := s.prov.DownloadMod(ctx, match.DownloadURL, dest, match.Hash, match.HashAlgo, match.FileName); err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, err)
 	}
-	origin := ModOrigin{
-		Source:     sourceForPlatform(indexers.ModIndexerName(msg.Indexer)),
-		Platform:   indexers.ModIndexerName(msg.Indexer),
-		ProjectID:  msg.ProjectId,
-		VersionID:  match.VersionID,
-		Hash:       match.Hash,
-		HashAlgo:   match.HashAlgo,
-		URL:        match.DownloadURL,
-		MCVersions: match.GameVersions,
-		Loaders:    match.Loaders,
+	// Resolve the project so the .pw.toml is keyed by the indexer's
+	// project slug and the display name comes from the project title
+	// (not the file name).
+	var (
+		projectSlug  string
+		projectTitle string
+	)
+	if project, perr := idx.GetMod(ctx, msg.ProjectId); perr == nil && project != nil {
+		projectSlug = project.Slug
+		projectTitle = project.Title
 	}
-	mod, _, err := s.placeModWithOrigin(ctx, server, dest, msg.FileName, false, origin, metrics.Attrs{
-		"file":   msg.FileName,
+	origin := ModOrigin{
+		Source:      sourceForPlatform(indexers.ModIndexerName(msg.Indexer)),
+		Platform:    indexerPlatform(msg.Indexer),
+		ProjectID:   msg.ProjectId,
+		Slug:        projectSlug,
+		DisplayName: projectTitle,
+		VersionID:   match.VersionID,
+		Hash:        match.Hash,
+		HashAlgo:    match.HashAlgo,
+		URL:         match.DownloadURL,
+		MCVersions:  match.GameVersions,
+		Loaders:     match.Loaders,
+	}
+	mod, _, err := s.placeModWithOrigin(ctx, server, dest, match.FileName, true, origin, metrics.Attrs{
+		"file":   match.FileName,
 		"from":   "version-change",
 		"to":     match.VersionNum,
 		"source": origin.Source.String(),
@@ -682,9 +896,22 @@ func (s *ModService) ChangeModVersion(ctx context.Context, req *connect.Request[
 	if err != nil {
 		return nil, err
 	}
+	// Keep the old file until placement succeeds; then remove both enabled
+	// and disabled copies so a version change cannot leave a stale duplicate.
+	if msg.FileName != match.FileName {
+		for _, dir := range []string{modsDir, modsDir + "_disabled"} {
+			oldPath := filepath.Join(dir, msg.FileName)
+			if err := os.Remove(oldPath); err != nil && !os.IsNotExist(err) {
+				return nil, connect.NewError(connect.CodeInternal, err)
+			}
+		}
+	}
+	// The previous "X is available" advertisement is now stale: the
+	// source version matches the latest we just installed.
+	s.writeModUpdate(server, match.FileName, mod, nil)
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_UPDATED,
-		metrics.Attrs{"file": msg.FileName, "to": match.VersionNum, "kind": "manual"},
-		"changed %s to %s", msg.FileName, match.VersionNum)
+		metrics.Attrs{"file": match.FileName, "from": msg.FileName, "to": match.VersionNum, "kind": "manual"},
+		"changed %s to %s", match.FileName, match.VersionNum)
 	return connect.NewResponse(&v1.ChangeModVersionResponse{
 		Mod:     mod,
 		Message: "Switched to " + match.VersionNum,

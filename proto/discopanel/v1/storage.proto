@@ -1394,6 +1394,11 @@ message ModUpdate {
   string latest_display_name = 7;
   // True when the user chose to skip this mod for future checks
   bool ignored = 8;
+  // File name the newer jar ships under on the source platform
+  // (Modrinth / CurseForge). When set, the upgrade flow renames the
+  // installed jar to this name; when empty, the jar is overwritten
+  // in place.
+  string latest_file_name = 9;
 }
 
 // Scheduled task definition

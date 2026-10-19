@@ -798,7 +798,7 @@
 														{m.versionNumber}
 													</Badge>
 													{#if isInstalling}
-														<Loader2 class="size-3 animate-spin text-status-busy" />
+														<Loader2 class="block size-3 shrink-0 animate-spin text-status-busy" />
 													{/if}
 												</div>
 												{#if versions.length > 0}
@@ -921,25 +921,6 @@
 												<Trash2 class="size-3.5" />
 											</Button>
 										</div>
-										<!-- Per-mod install progress. The bar shows the live
-										     status from the shared store; before the mod
-										     enters the install it has no bar. -->
-										{#if status === 'installing'}
-											<div
-												class="mt-2 h-1 w-full overflow-hidden rounded-full bg-muted"
-											>
-												<div
-													class="h-full w-1/3 animate-[indeterminate_1.4s_ease-in-out_infinite] bg-status-busy"
-												></div>
-											</div>
-										{:else if status === 'pending'}
-											<div
-												class="mt-2 h-1 w-full overflow-hidden rounded-full bg-muted"
-												title="Queued for install"
-											>
-												<div class="h-full w-1/4 bg-muted-foreground/30"></div>
-											</div>
-										{/if}
 									</li>
 								{/each}
 							</ul>

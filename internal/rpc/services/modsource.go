@@ -23,44 +23,66 @@ import (
 // ModOrigin is the source-tracking info that travels with a freshly
 // installed mod. Empty fields mean "we have no source for this jar".
 type ModOrigin struct {
-	Source       v1.ModSource
-	Platform     string // "curseforge" or "modrinth"; "" when MANUAL
-	ProjectID    string
-	VersionID    string
-	Hash         string
-	HashAlgo     string
-	URL          string
-	DisplayName  string
-	ModID        string // declared mod id from the jar
-	MCVersions   []string
-	Loaders      []string
+	Source      v1.ModSource
+	Platform    string // "curseforge" or "modrinth"; "" when MANUAL
+	ProjectID   string
+	VersionID   string
+	Hash        string
+	HashAlgo    string
+	URL         string
+	DisplayName string
+	ModID       string // declared mod id from the jar
+	// Slug is the indexer's project slug (Modrinth / CurseForge). When
+	// set, the .pw.toml lives under this name so a change-version
+	// doesn't leave the old versioned name on disk. Prism does the same.
+	Slug       string
+	MCVersions []string
+	Loaders    []string
 }
 
 // adoptedOriginFromMatch builds a ModOrigin from a fingerprint match.
 func adoptedOriginFromMatch(m indexers.ModMatch, modID, displayName string) ModOrigin {
 	o := ModOrigin{
-		Source:    sourceForPlatform(hashAlgoPlatform(m.HashAlgo)),
-		Platform:  hashAlgoPlatform(m.HashAlgo),
-		ProjectID: m.ProjectID,
-		VersionID: m.VersionID,
-		Hash:      m.Hash,
-		HashAlgo:  m.HashAlgo,
-		URL:       m.DownloadURL,
-		ModID:     modID,
+		Source:      sourceForPlatform(hashAlgoPlatform(m.HashAlgo)),
+		Platform:    hashAlgoPlatform(m.HashAlgo),
+		ProjectID:   m.ProjectID,
+		VersionID:   m.VersionID,
+		Hash:        m.Hash,
+		HashAlgo:    m.HashAlgo,
+		URL:         m.DownloadURL,
+		ModID:       modID,
 		DisplayName: displayName,
 	}
 	return o
 }
 
 // sourceForPlatform maps a platform name onto the proto enum.
+// Accepts both the indexer registry names ("fuego", "modrinth") and
+// the historical fingerprint names ("curseforge", "modrinth") so
+// callers using either side of the codebase land on the right enum.
 func sourceForPlatform(platform string) v1.ModSource {
 	switch platform {
-	case "curseforge":
+	case "curseforge", "fuego":
 		return v1.ModSource_MOD_SOURCE_CURSEFORGE
 	case "modrinth":
 		return v1.ModSource_MOD_SOURCE_MODRINTH
 	}
 	return v1.ModSource_MOD_SOURCE_MANUAL
+}
+
+// platformFromSource is the inverse of sourceForPlatform for the two
+// real indexer platforms, returning the .pw.toml "platform" string.
+// Used when we already know the mod's ModSource (e.g. the bulk
+// apply-update path) and need the matching platform name without
+// re-deriving it from a hash algo that might be the new version's.
+func platformFromSource(src v1.ModSource) string {
+	switch src {
+	case v1.ModSource_MOD_SOURCE_CURSEFORGE:
+		return "curseforge"
+	case v1.ModSource_MOD_SOURCE_MODRINTH:
+		return "modrinth"
+	}
+	return ""
 }
 
 // hashAlgoPlatform returns the platform implied by a hash algorithm
@@ -75,18 +97,32 @@ func hashAlgoPlatform(algo string) string {
 }
 
 // writeMetadata serializes the origin as a .pw.toml next to the jar.
-// Slug is the bare file name without .jar / .disabled.
+// The file name lives under the indexer's project slug (e.g.
+// "entityculling") when known, otherwise under the on-disk file name
+// slug — the same convention Prism uses. Any pre-existing .pw.toml
+// keyed by the file name slug is removed so we never end up with two
+// files describing the same mod.
 func (s *ModService) writeMetadata(server *v1.Server, fileName string, o ModOrigin) {
 	if o.Source == v1.ModSource_MOD_SOURCE_MANUAL || o.Source == v1.ModSource_MOD_SOURCE_UNSPECIFIED {
 		return
 	}
-	slug := provisioner.SlugForFile(fileName)
+	newSlug := o.Slug
+	if newSlug == "" {
+		newSlug = provisioner.SlugForFile(fileName)
+	}
+	oldSlug := provisioner.SlugForFile(fileName)
+	if oldSlug != newSlug {
+		if err := provisioner.DeleteModMetadata(server.DataPath, oldSlug); err != nil {
+			s.log.Debug("No old mod metadata to remove for %s: %v", oldSlug, err)
+		}
+	}
 	platform := o.Platform
 	if platform == "" {
 		platform = hashAlgoPlatform(o.HashAlgo)
 	}
 	m := provisioner.ModMetadata{
-		Slug:        slug,
+		Slug:        newSlug,
+		FileName:    fileName,
 		DisplayName: coalesce(o.DisplayName, modDisplayName(fileName)),
 		ModID:       o.ModID,
 		Source:      o.Source,
@@ -112,10 +148,64 @@ func coalesce(a, b string) string {
 }
 
 // removeMetadata removes the .pw.toml for a given jar file name.
+// Handles both the legacy "slug from file name" layout and the new
+// "slug from indexer" layout.
 func (s *ModService) removeMetadata(server *v1.Server, fileName string) {
 	slug := provisioner.SlugForFile(fileName)
 	if err := provisioner.DeleteModMetadata(server.DataPath, slug); err != nil {
 		s.log.Debug("No mod metadata to remove for %s: %v", fileName, err)
+	}
+	if meta, err := provisioner.FindMetadataByFileName(server.DataPath, fileName); err == nil && meta != nil && meta.Slug != slug {
+		if err := provisioner.DeleteModMetadata(server.DataPath, meta.Slug); err != nil {
+			s.log.Debug("No mod metadata to remove for %s: %v", fileName, err)
+		}
+	}
+}
+
+// writeModUpdate stamps the cached update advertisement onto the
+// mod's .pw.toml so the next ApplyModUpdates call can find the URL
+// and hash without a fresh indexer round trip. The .pw.toml stays
+// under whatever slug it already lives at; the indexer-slug rename
+// happens separately on the next install / change-version.
+func (s *ModService) writeModUpdate(server *v1.Server, fileName string, m *v1.Mod, upd *v1.ModUpdate) {
+	if m == nil || fileName == "" {
+		return
+	}
+	// Skip manual / unknown source mods: no .pw.toml to update.
+	if m.ModSource == v1.ModSource_MOD_SOURCE_UNSPECIFIED ||
+		m.ModSource == v1.ModSource_MOD_SOURCE_MANUAL {
+		return
+	}
+	// Locate the existing .pw.toml. Try the file name slug first
+	// (legacy layout), then fall back to scanning for one that
+	// records this file name.
+	slug := provisioner.SlugForFile(fileName)
+	meta, err := provisioner.ReadModMetadata(server.DataPath, slug)
+	if err != nil || meta == nil {
+		if fallback, ferr := provisioner.FindMetadataByFileName(server.DataPath, fileName); ferr == nil && fallback != nil {
+			meta = fallback
+			slug = fallback.Slug
+		} else {
+			return
+		}
+	}
+	// Clear a stale advertisement when the mod is now up to date.
+	if upd == nil || (upd.LatestVersionId == "" && upd.DownloadUrl == "" && !upd.Ignored) {
+		meta.Update = nil
+	} else {
+		meta.Update = &provisioner.ModUpdate{
+			LatestVersion:     upd.LatestVersion,
+			LatestVersionId:   upd.LatestVersionId,
+			LatestFileName:    upd.LatestFileName,
+			DownloadUrl:       upd.DownloadUrl,
+			LatestHash:        upd.LatestHash,
+			LatestHashAlgo:    upd.LatestHashAlgo,
+			LatestDisplayName: upd.LatestDisplayName,
+			Ignored:           upd.Ignored,
+		}
+	}
+	if err := provisioner.WriteModMetadata(server.DataPath, *meta); err != nil {
+		s.log.Warn("Failed to update cached update info for %s: %v", fileName, err)
 	}
 }
 
@@ -134,7 +224,9 @@ func applyOriginToMod(m *v1.Mod, o ModOrigin) {
 		s := o.VersionID
 		m.SourceVersionId = s
 	}
-	if m.SourceSlug == "" {
+	if o.Slug != "" {
+		m.SourceSlug = o.Slug
+	} else if m.SourceSlug == "" {
 		m.SourceSlug = provisioner.SlugForFile(m.FileName)
 	}
 	if o.URL != "" {
@@ -155,10 +247,19 @@ func applyOriginToMod(m *v1.Mod, o ModOrigin) {
 // Used by the list / get paths so existing rows stay accurate even before
 // the next install refreshes them.
 func adoptFromMetadata(server *v1.Server, fileName string, m *v1.Mod) {
+	// First try the legacy key: .pw.toml named after the on-disk file.
+	// This covers every install done before the indexer-slug rename.
 	slug := provisioner.SlugForFile(fileName)
 	meta, err := provisioner.ReadModMetadata(server.DataPath, slug)
 	if err != nil || meta == nil {
-		return
+		// Fall back to scanning the index dir for a .pw.toml whose
+		// stored filename matches the jar we just scanned.
+		if fallback, ferr := provisioner.FindMetadataByFileName(server.DataPath, fileName); ferr == nil && fallback != nil {
+			meta = fallback
+			slug = fallback.Slug
+		} else {
+			return
+		}
 	}
 	if m.ModSource == v1.ModSource_MOD_SOURCE_UNSPECIFIED ||
 		m.ModSource == v1.ModSource_MOD_SOURCE_MANUAL {
@@ -181,6 +282,21 @@ func adoptFromMetadata(server *v1.Server, fileName string, m *v1.Mod) {
 	}
 	if m.SourceHashAlgo == "" {
 		m.SourceHashAlgo = meta.HashAlgo
+	}
+	// Rehydrate the cached update advertisement so per-row "Update
+	// mod" buttons work without re-running CheckModUpdates.
+	if meta.Update != nil && m.Update == nil {
+		m.Update = &v1.ModUpdate{
+			FileName:          fileName,
+			LatestVersion:     meta.Update.LatestVersion,
+			LatestVersionId:   meta.Update.LatestVersionId,
+			LatestFileName:    meta.Update.LatestFileName,
+			DownloadUrl:       meta.Update.DownloadUrl,
+			LatestHash:        meta.Update.LatestHash,
+			LatestHashAlgo:    meta.Update.LatestHashAlgo,
+			LatestDisplayName: meta.Update.LatestDisplayName,
+			Ignored:           meta.Update.Ignored,
+		}
 	}
 }
 
@@ -270,14 +386,14 @@ func modrinthOriginFromMatch(
 	hash, algo, fileName string,
 ) ModOrigin {
 	o := adoptedOriginFromMatch(match, "", modDisplayName(fileName))
+	o.Source = v1.ModSource_MOD_SOURCE_MODRINTH
+	o.Platform = "modrinth"
+	o.Hash, o.HashAlgo, o.URL = hash, algo, match.DownloadURL
 	o.ModID = readDeclaredModID(server, fileName)
 	if project, err := idx.GetMod(ctx, match.ProjectID); err == nil && project != nil {
 		o.DisplayName = project.Title
 		if project.Slug != "" {
-			o.ModID = project.Slug // reuse as the cross-platform identifier; final slug lives on the mod row
-		}
-		if project.PageURL != "" {
-			o.URL = project.PageURL
+			o.Slug = project.Slug
 		}
 	}
 	return o
@@ -290,13 +406,13 @@ func cfOriginFromMatch(
 	hash, algo, fileName string,
 ) ModOrigin {
 	o := adoptedOriginFromMatch(match, "", modDisplayName(fileName))
+	o.Source = v1.ModSource_MOD_SOURCE_CURSEFORGE
+	o.Platform = "curseforge"
+	o.Hash, o.HashAlgo, o.URL = hash, algo, match.DownloadURL
 	if project, err := idx.GetMod(ctx, match.ProjectID); err == nil && project != nil {
 		o.DisplayName = project.Title
 		if project.Slug != "" {
-			o.ModID = project.Slug
-		}
-		if project.PageURL != "" {
-			o.URL = project.PageURL
+			o.Slug = project.Slug
 		}
 	}
 	return o

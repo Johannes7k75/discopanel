@@ -38,6 +38,8 @@
 	let running = $state(false);
 	let done = $state(0);
 	let total = $state(0);
+	let completed = $state(false);
+	let runMods = $state<Mod[]>([]);
 	let adoptions = $state<Array<{ fileName: string; ok: boolean; message: string }>>(
 		[]
 	);
@@ -49,34 +51,32 @@
 			total = 0;
 			running = false;
 			skipAll = false;
+			completed = false;
+			runMods = [];
 		}
 	});
 
 	async function run() {
+		if (running || completed || skipAll || mods.length === 0) return;
+		runMods = [...mods];
+		const runIndexer = indexer;
 		running = true;
-		total = mods.length;
-		for (const m of mods) {
+		total = runMods.length;
+		for (const m of runMods) {
 			try {
-				if (skipAll) {
-					adoptions = [
-						...adoptions,
-						{ fileName: m.fileName, ok: false, message: 'skipped' }
-					];
-				} else {
-					const resp = await rpcClient.mod.ensureModMetadata({
-						serverId: server.id,
+				const resp = await rpcClient.mod.ensureModMetadata({
+					serverId: server.id,
+					fileName: m.fileName,
+					indexer: runIndexer
+				});
+				adoptions = [
+					...adoptions,
+					{
 						fileName: m.fileName,
-						indexer
-					});
-					adoptions = [
-						...adoptions,
-						{
-							fileName: m.fileName,
-							ok: resp.adopted,
-							message: resp.message || (resp.adopted ? 'identified' : 'no match')
-						}
-					];
-				}
+						ok: resp.adopted,
+						message: resp.message || (resp.adopted ? 'identified' : 'no match')
+					}
+				];
 			} catch (err) {
 				adoptions = [
 					...adoptions,
@@ -87,18 +87,26 @@
 			done = done + 1;
 		}
 		running = false;
+		completed = true;
 		const adopted = adoptions.filter((a) => a.ok).length;
 		if (adopted > 0) {
-			notify.success(`Identified ${adopted} of ${mods.length} mods`);
-		} else if (skipAll) {
-			notify.info('Skipped identification');
+			notify.success(`Identified ${adopted} of ${runMods.length} mods`);
 		} else {
 			notify.warning('No matches found on the chosen platform');
 		}
 		onAdopted?.();
 	}
 
-	let canRun = $derived(mods.length > 0 && !running);
+	function handlePrimaryAction() {
+		if (skipAll || completed) {
+			onClose();
+			return;
+		}
+		void run();
+	}
+
+	let canRun = $derived(mods.length > 0 && !running && !completed);
+	let displayMods = $derived(runMods.length > 0 ? runMods : mods);
 </script>
 
 <Dialog
@@ -114,7 +122,7 @@
 				Identify mod sources
 			</DialogTitle>
 			<DialogDescription>
-				{mods.length} {mods.length === 1 ? 'mod needs' : 'mods need'} a platform before
+				{displayMods.length} {displayMods.length === 1 ? 'mod needs' : 'mods need'} a platform before
 				DiscoPanel can check for updates. Pick the store the jar came from, or skip
 				to leave it as a manual upload.
 			</DialogDescription>
@@ -128,6 +136,8 @@
 					ModIndexer.MODRINTH
 						? 'border-primary bg-primary/5'
 						: 'hover:bg-accent/40'}"
+					disabled={running || completed}
+					aria-pressed={indexer === ModIndexer.MODRINTH}
 					onclick={() => (indexer = ModIndexer.MODRINTH)}
 				>
 					Modrinth
@@ -138,6 +148,8 @@
 					ModIndexer.CURSEFORGE
 						? 'border-primary bg-primary/5'
 						: 'hover:bg-accent/40'}"
+					disabled={running || completed}
+					aria-pressed={indexer === ModIndexer.CURSEFORGE}
 					onclick={() => (indexer = ModIndexer.CURSEFORGE)}
 				>
 					CurseForge
@@ -145,17 +157,17 @@
 			</div>
 
 			<label class="flex cursor-pointer items-center gap-2 text-sm">
-				<input type="checkbox" bind:checked={skipAll} class="size-4" />
+				<input type="checkbox" bind:checked={skipAll} class="size-4" disabled={running || completed} />
 				<span>Skip all (leave as manual upload)</span>
 			</label>
 
-			{#if mods.length > 0}
+			{#if displayMods.length > 0 && !completed}
 				<div class="rounded-md border bg-muted/20 p-2">
 					<p class="mb-1 text-[11px] text-muted-foreground uppercase tracking-wider">
 						Mods to identify
 					</p>
 					<ul class="space-y-0.5 text-sm">
-						{#each mods as m (m.fileName)}
+						{#each displayMods as m (m.fileName)}
 							<li class="flex items-center justify-between gap-2">
 								<span class="truncate">{m.fileName}</span>
 								<Badge variant="secondary" class="text-[10px]">manual</Badge>
@@ -165,7 +177,7 @@
 				</div>
 			{/if}
 
-			{#if adoptions.length > 0}
+			{#if adoptions.length > 0 && !skipAll}
 				<div class="rounded-md border bg-muted/20 p-2">
 					<p class="mb-1 text-[11px] text-muted-foreground uppercase tracking-wider">
 						Result
@@ -188,12 +200,14 @@
 
 		<DialogFooter>
 			<Button variant="outline" onclick={onClose} disabled={running}>Close</Button>
-			<Button onclick={run} disabled={!canRun}>
+			<Button onclick={handlePrimaryAction} disabled={running || (!skipAll && !completed && !canRun)}>
 				{#if running}
 					<Loader2 class="size-4 animate-spin" />
 					Identifying {done}/{total}...
-				{:else if adoptions.length === total && total > 0}
+				{:else if completed}
 					Done
+				{:else if skipAll}
+					Skip
 				{:else}
 					<Search class="size-4" />
 					Identify

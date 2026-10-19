@@ -83,6 +83,12 @@
 	let selectedModpackVersion = $state('');
 	let updatingModpack = $state(false);
 	let ignoringUpdate = $state(false);
+	let pendingModpackInstallVersion = $state('');
+	let modpackIdentity = '';
+	let modpackRequestGeneration = 0;
+	let modpackVersionsGeneration = 0;
+	let previousModpackVersionInfo = '';
+	let previousInstalledModpackVersion = server.modpackVersionId;
 
 	let modpackVersionLabel = $derived(
 		(id: string) => modpackVersions.find((v) => v.id === id)?.displayName || id
@@ -90,74 +96,184 @@
 	let canInstallModpackVersion = $derived(
 		stopped &&
 			!updatingModpack &&
-			!loadingModpack &&
+			(!loadingModpack || modpackVersions.length > 0) &&
 			!!selectedModpackVersion &&
-			selectedModpackVersion !== server.modpackVersionId
+			selectedModpackVersion !== (pendingModpackInstallVersion || server.modpackVersionId)
 	);
 
 	// Pack metadata and versions follow the linked pack
 	$effect(() => {
+		const serverId = server.id;
 		const id = server.modpackId;
-		untrack(() => loadModpack(id));
+		const installedVersionId = server.modpackVersionId;
+		const versionInfo = server.modpackUpdateVersionId || installedVersionId || '';
+		const identity = `${serverId}:${id}`;
+		if (identity !== modpackIdentity) {
+			modpackIdentity = identity;
+			previousModpackVersionInfo = versionInfo;
+			previousInstalledModpackVersion = installedVersionId;
+			pendingModpackInstallVersion = '';
+			selectedModpackVersion = installedVersionId || '';
+			updatingModpack = false;
+			ignoringUpdate = false;
+			modpack = null;
+			modpackVersions = [];
+			const generation = ++modpackRequestGeneration;
+			const versionsGeneration = ++modpackVersionsGeneration;
+			untrack(() => loadModpack(serverId, id, generation, versionsGeneration));
+		} else if (installedVersionId !== previousInstalledModpackVersion) {
+			const wasAtInstalledVersion =
+				selectedModpackVersion ===
+				(pendingModpackInstallVersion || previousInstalledModpackVersion);
+			previousInstalledModpackVersion = installedVersionId;
+			if (wasAtInstalledVersion) selectedModpackVersion = installedVersionId || '';
+			if (pendingModpackInstallVersion === installedVersionId) {
+				pendingModpackInstallVersion = '';
+			}
+		}
+		if (identity === modpackIdentity && versionInfo !== previousModpackVersionInfo) {
+			previousModpackVersionInfo = versionInfo;
+			const generation = modpackRequestGeneration;
+			const versionsGeneration = ++modpackVersionsGeneration;
+			untrack(() => refreshModpackVersions(serverId, id, generation, versionsGeneration));
+		}
 	});
 
-	async function loadModpack(id: string) {
-		modpack = null;
-		modpackVersions = [];
-		selectedModpackVersion = '';
-		if (!id) return;
+	function sameModpackVersions(a: Version[], b: Version[]): boolean {
+		return (
+			a.length === b.length &&
+			a.every((version, index) => {
+				const next = b[index];
+				return (
+					version.id === next.id &&
+					version.displayName === next.displayName &&
+					version.releaseType === next.releaseType &&
+					version.versionNumber === next.versionNumber &&
+					version.sortIndex === next.sortIndex &&
+					version.fileDate?.seconds === next.fileDate?.seconds &&
+					version.fileDate?.nanos === next.fileDate?.nanos
+				);
+			})
+		);
+	}
+
+	async function refreshModpackVersions(
+		serverId: string,
+		id: string,
+		generation: number,
+		versionsGeneration: number
+	) {
+		try {
+			const response = await rpcClient.modpack.getModpackVersions({
+				id,
+				gameVersion: '',
+				modLoader: ''
+			});
+			if (
+				generation !== modpackRequestGeneration ||
+				versionsGeneration !== modpackVersionsGeneration ||
+				server.id !== serverId ||
+				server.modpackId !== id
+			) return;
+			const versions = response.versions ?? [];
+			if (!sameModpackVersions(modpackVersions, versions)) modpackVersions = versions;
+		} catch (error) {
+			if (generation === modpackRequestGeneration && versionsGeneration === modpackVersionsGeneration) {
+				console.error('Failed to refresh modpack versions:', error);
+			}
+		}
+	}
+
+	async function loadModpack(
+		serverId: string,
+		id: string,
+		generation: number,
+		versionsGeneration: number
+	) {
+		if (!id) {
+			loadingModpack = false;
+			return;
+		}
 		loadingModpack = true;
 		try {
 			const [pack, versions] = await Promise.all([
 				rpcClient.modpack.getModpack({ id }),
 				rpcClient.modpack.getModpackVersions({ id, gameVersion: '', modLoader: '' })
 			]);
-			if (server.modpackId !== id) return;
+			if (generation !== modpackRequestGeneration || server.id !== serverId || server.modpackId !== id) return;
 			modpack = pack.modpack ?? null;
-			modpackVersions = versions.versions ?? [];
-			selectedModpackVersion = server.modpackUpdateVersionId || server.modpackVersionId || '';
+			const nextVersions = versions.versions ?? [];
+			if (
+				versionsGeneration === modpackVersionsGeneration &&
+				!sameModpackVersions(modpackVersions, nextVersions)
+			) {
+				modpackVersions = nextVersions;
+			}
 		} catch (error) {
-			console.error('Failed to load modpack versions:', error);
+			if (generation === modpackRequestGeneration) {
+				console.error('Failed to load modpack versions:', error);
+			}
 		} finally {
-			loadingModpack = false;
+			if (generation === modpackRequestGeneration) loadingModpack = false;
 		}
 	}
 
 	// Pins the chosen version, the next start installs it
 	async function installModpackVersion() {
 		if (!canInstallModpackVersion) return;
+		const identity = modpackIdentity;
+		const generation = modpackRequestGeneration;
+		const versionId = selectedModpackVersion;
 		updatingModpack = true;
 		try {
 			await rpcClient.server.updateServer(
 				create(UpdateServerRequestSchema, {
 					id: server.id,
 					modpackId: server.modpackId,
-					modpackVersionId: selectedModpackVersion
+					modpackVersionId: versionId
 				})
 			);
-			notify.success(
-				`Modpack set to ${modpackVersionLabel(selectedModpackVersion)}. Start the server to install it.`
-			);
+			if (identity !== modpackIdentity || generation !== modpackRequestGeneration) return;
+			if (versionId === server.modpackVersionId) {
+				pendingModpackInstallVersion = '';
+				notify.success('Pending modpack change cleared');
+			} else {
+				pendingModpackInstallVersion = versionId;
+				notify.success(
+					`Modpack set to ${modpackVersionLabel(versionId)}. Start the server to apply it.`
+				);
+			}
 			onUpdate?.();
 		} catch (error) {
 			// Interceptor already toasts the failure
 			console.error(error);
 		} finally {
-			updatingModpack = false;
+			if (identity === modpackIdentity && generation === modpackRequestGeneration) {
+				updatingModpack = false;
+			}
 		}
 	}
 
 	async function ignoreModpackUpdate() {
+		const identity = modpackIdentity;
+		const generation = modpackRequestGeneration;
 		ignoringUpdate = true;
 		try {
 			await dismissModpackUpdate(server);
+			if (identity !== modpackIdentity || generation !== modpackRequestGeneration) return;
 			onUpdate?.();
 		} catch (error) {
 			// Interceptor already toasts the failure
 			console.error(error);
 		} finally {
-			ignoringUpdate = false;
+			if (identity === modpackIdentity && generation === modpackRequestGeneration) {
+				ignoringUpdate = false;
+			}
 		}
+	}
+
+	function selectModpackVersion(value: string | undefined) {
+		selectedModpackVersion = value || '';
 	}
 	let displayFavicon = $derived(uploadedFavicon || server.favicon);
 	let usedPorts = $state<Record<number, boolean>>({});
@@ -446,21 +562,23 @@
 
 	<div class="min-h-0 flex-1 overflow-y-auto">
 		<div class="w-full space-y-7 px-2 py-2">
-			{#if server.modpackId && (loadingModpack || modpackVersions.length > 0 || server.modpackUpdateVersionId)}
+			{#if server.modpackId}
 				<section id="modpack" class="scroll-mt-4">
 					<h3 class="mb-2 text-sm font-medium">Modpack</h3>
 					<div
 						class="flex flex-col gap-4 rounded-xl border bg-card p-4 sm:flex-row sm:items-start sm:justify-between"
 					>
 						<div class="min-w-0">
-							<p class="truncate text-sm font-medium">{modpack?.name ?? 'Modpack'}</p>
+							<p class="truncate text-sm font-medium">
+								{modpack?.name ?? (loadingModpack ? 'Loading modpack…' : server.modpackId)}
+							</p>
 							{#if server.modpackVersionId}
 								<p class="mt-0.5 text-xs text-muted-foreground">
 									Installed {modpackVersionLabel(server.modpackVersionId)}
 								</p>
 							{/if}
-							{#if server.modpackUpdateVersionId}
-								<p class="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-status-busy">
+							{#if server.modpackVersionId && modpackUpdatePending(server)}
+								<div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-status-busy">
 									<CircleArrowUp class="size-3.5 shrink-0" />
 									<span>{server.modpackUpdateVersionName} is available</span>
 									{#if server.modpackUpdateFileDate}
@@ -469,15 +587,32 @@
 										</span>
 									{/if}
 									{#if modpackUpdatePending(server)}
-										<button
+										<Button
 											type="button"
-											class="text-muted-foreground underline-offset-2 hover:underline disabled:opacity-50"
+											variant="outline"
+											size="sm"
+											class="h-6 px-2 text-[11px]"
 											disabled={ignoringUpdate}
+											aria-label="Ignore modpack update"
 											onclick={ignoreModpackUpdate}
 										>
+											{#if ignoringUpdate}<Loader2 class="size-3 animate-spin" />{/if}
 											Ignore
-										</button>
+										</Button>
 									{/if}
+								</div>
+							{/if}
+							{#if pendingModpackInstallVersion}
+								<p class="mt-1.5 text-xs text-status-busy" role="status">
+									{#if server.modpackVersionId}
+										Start the server to apply version {modpackVersionLabel(pendingModpackInstallVersion)}.
+									{:else}
+										Start the server to install version {modpackVersionLabel(pendingModpackInstallVersion)}. Installed version and update info will appear after it starts.
+									{/if}
+								</p>
+							{:else if !server.modpackVersionId}
+								<p class="mt-1.5 text-xs text-muted-foreground">
+									Start the server first to see the installed version and update information.
 								</p>
 							{/if}
 						</div>
@@ -486,16 +621,15 @@
 							<Select
 								type="single"
 								value={selectedModpackVersion}
-								onValueChange={(value: string | undefined) =>
-									(selectedModpackVersion = value || '')}
-								disabled={loadingModpack ||
+								onValueChange={selectModpackVersion}
+								disabled={(loadingModpack && modpackVersions.length === 0) ||
 									!stopped ||
 									updatingModpack ||
 									modpackVersions.length === 0}
 							>
 								<SelectTrigger id="modpack_version" class="h-9 w-full">
 									<span class="truncate">
-										{#if loadingModpack}
+										{#if loadingModpack && modpackVersions.length === 0}
 											Loading versions...
 										{:else if selectedModpackVersion}
 											{modpackVersionLabel(selectedModpackVersion)}
@@ -513,9 +647,9 @@
 											{#if version.releaseType && version.releaseType !== ReleaseType.RELEASE}
 												({enumLabel(ReleaseTypeSchema, version.releaseType)})
 											{/if}
-											{#if version.id === server.modpackVersionId}
+											{#if server.modpackVersionId && version.id === server.modpackVersionId}
 												· installed
-											{:else if version.id === server.modpackUpdateVersionId}
+											{:else if server.modpackVersionId && version.id === server.modpackUpdateVersionId}
 												· newer
 											{/if}
 										</SelectItem>

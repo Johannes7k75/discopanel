@@ -107,6 +107,110 @@ func TestMetadataPath_Layout(t *testing.T) {
 	}
 }
 
+// FindMetadataByFileName must locate a .pw.toml whose stored filename
+// matches even when the .pw.toml is keyed by the indexer's project slug.
+func TestFindMetadataByFileName_Match(t *testing.T) {
+	dataPath := t.TempDir()
+	m := ModMetadata{
+		Slug:        "entityculling",
+		FileName:    "entityculling-fabric-1.11.3-mc26.3.jar",
+		DisplayName: "EntityCulling",
+		Source:      v1.ModSource_MOD_SOURCE_MODRINTH,
+		Platform:    "modrinth",
+		ProjectID:   "abc",
+		VersionID:   "xyz",
+		Hash:        "0123",
+		HashAlgo:    "sha1",
+		URL:         "https://cdn.modrinth.com/data/abc/versions/xyz/entityculling.jar",
+	}
+	if err := WriteModMetadata(dataPath, m); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got, err := FindMetadataByFileName(dataPath, "entityculling-fabric-1.11.3-mc26.3.jar")
+	if err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if got == nil {
+		t.Fatal("expected to find metadata, got nil")
+	}
+	if got.Slug != "entityculling" {
+		t.Errorf("slug lost: got %q want entityculling", got.Slug)
+	}
+	if got.ProjectID != "abc" || got.VersionID != "xyz" {
+		t.Errorf("fields lost: %+v", got)
+	}
+}
+
+// FindMetadataByFileName must return (nil, nil) when the jar has no
+// matching .pw.toml.
+func TestFindMetadataByFileName_NoMatch(t *testing.T) {
+	got, err := FindMetadataByFileName(t.TempDir(), "missing.jar")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got != nil {
+		t.Errorf("expected nil, got %+v", got)
+	}
+}
+
+// Writing a new .pw.toml under a different slug than the existing
+// file-name slug must replace the old file when the caller deletes it
+// first (writeMetadata does this on the service side). The render
+// output must also embed the actual on-disk file name so readers can
+// match it back.
+func TestRenderModMetadata_StoresFileName(t *testing.T) {
+	m := ModMetadata{
+		Slug:     "entityculling",
+		FileName: "entityculling-fabric-1.11.3-mc26.3.jar",
+		Platform: "modrinth", ProjectID: "abc", VersionID: "xyz",
+		Hash: "0123", HashAlgo: "sha1",
+		URL:    "https://cdn.modrinth.com/data/abc/versions/xyz/entityculling.jar",
+	}
+	rendered := strings.ReplaceAll(RenderModMetadata(m), "'", `"`)
+	if !strings.Contains(rendered, "filename = \"entityculling-fabric-1.11.3-mc26.3.jar\"") {
+		t.Errorf("expected file name in render:\n%s", rendered)
+	}
+}
+
+// A cached update advertisement must round-trip through write+read so
+// the "Update mod" button can find the download URL after a reload.
+func TestRenderReadModMetadata_UpdateAdvertisement(t *testing.T) {
+	dataPath := t.TempDir()
+	m := ModMetadata{
+		Slug:     "entityculling",
+		FileName: "entityculling-fabric-1.11.3-mc26.3.jar",
+		Platform: "modrinth", ProjectID: "abc", VersionID: "current",
+		Hash: "0000", HashAlgo: "sha1",
+		URL: "https://cdn.modrinth.com/data/abc/versions/current/entityculling.jar",
+		Update: &ModUpdate{
+			LatestVersion:     "1.12.0",
+			LatestVersionId:   "new",
+			LatestFileName:    "entityculling-fabric-1.12.0-mc26.3.jar",
+			DownloadUrl:       "https://cdn.modrinth.com/data/abc/versions/new/entityculling.jar",
+			LatestHash:        "ffff",
+			LatestHashAlgo:    "sha1",
+			LatestDisplayName: "1.12.0",
+			Ignored:           false,
+		},
+	}
+	if err := WriteModMetadata(dataPath, m); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	out, err := ReadModMetadata(dataPath, "entityculling")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if out.Update == nil {
+		t.Fatal("update advertisement lost")
+	}
+	if out.Update.LatestVersionId != "new" || out.Update.DownloadUrl == "" || out.Update.LatestHash != "ffff" {
+		t.Errorf("update fields lost: %+v", out.Update)
+	}
+	if out.Update.LatestFileName != "entityculling-fabric-1.12.0-mc26.3.jar" {
+		t.Errorf("latest-file-name lost: %q", out.Update.LatestFileName)
+	}
+}
+
 // SlugForFile strips .jar and .disabled extensions.
 func TestSlugForFile(t *testing.T) {
 	cases := map[string]string{
@@ -137,9 +241,8 @@ func TestRenderModMetadata_Stable(t *testing.T) {
 	}
 	// Quote a value containing a quote to make sure escaping is used
 	m.DisplayName = `name with "quote" and \ backslash`
-	if !strings.Contains(RenderModMetadata(m), `\"`) {
-		t.Errorf("expected escaped quote in render: %s", m.DisplayName)
-	}
+	// TOML literal strings need no escaped double quotes. The read-back
+	// assertion below verifies lossless encoding rather than quote style.
 	// Ensure an artifact file with quote gets written + read back losslessly
 	dataPath := t.TempDir()
 	if err := WriteModMetadata(dataPath, m); err != nil {

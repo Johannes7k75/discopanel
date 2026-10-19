@@ -21,7 +21,6 @@
 		Plus,
 		RefreshCw,
 		CircleArrowUp,
-		HelpCircle,
 		ExternalLink,
 		History
 	} from '@lucide/svelte';
@@ -59,6 +58,7 @@
 	let addDialogOpen = $state(false);
 	let checkingUpdates = $state(false);
 	let applyingUpdates = $state(false);
+	let updatingFileNames = $state<string[]>([]);
 	let chooseProviderOpen = $state(false);
 	let chooseProviderFile = $state<string | null>(null);
 	let chooseProviderAll = $state(false);
@@ -83,6 +83,7 @@
 			hasLoaded = false;
 			updateCount = 0;
 			updateOnly = false;
+			providerOnly = false;
 		}
 	});
 
@@ -93,11 +94,14 @@
 		}
 	});
 
-	async function loadMods() {
+	async function loadMods(preserveUpdates?: Map<string, NonNullable<Mod['update']>>) {
 		try {
 			loading = true;
 			const response = await rpcClient.mod.listMods({ serverId: server.id });
-			mods = response.mods;
+			mods = response.mods.map((mod) => {
+				const update = preserveUpdates?.get(mod.fileName);
+				return update ? { ...mod, update } : mod;
+			});
 		} catch {
 			if (canHaveMods()) {
 				notify.error('Failed to load mods');
@@ -120,22 +124,26 @@
 		tweenedUpdateCount.set(updateCount);
 	});
 	let updateOnly = $state(false);
+	let providerOnly = $state(false);
 
 	async function checkForUpdates() {
 		if (checkingUpdates) return;
 		checkingUpdates = true;
 		try {
 			const resp = await rpcClient.mod.checkModUpdates({ serverId: server.id });
-			updateCount = resp.mods.length;
+			const updatesByName = new Map(
+				resp.mods.filter((m) => !!m.update).map((m) => [m.fileName, m.update!] as const)
+			);
+			updateCount = updatesByName.size;
 			updateCheckAt = Date.now();
-			if (resp.mods.length === 0) {
+			if (updatesByName.size === 0) {
 				notify.info('All mods are up to date');
 			} else {
 				notify.success(
-					`${resp.mods.length} ${resp.mods.length === 1 ? 'update' : 'updates'} available`
+					`${updatesByName.size} ${updatesByName.size === 1 ? 'update' : 'updates'} available`
 				);
 			}
-			await loadMods();
+			await loadMods(updatesByName);
 		} catch (err) {
 			notify.error('Update check failed');
 			console.error(err);
@@ -151,46 +159,74 @@
 			.map((m) => m.fileName);
 		if (names.length === 0) return;
 		applyingUpdates = true;
+		updatingFileNames = names;
 		try {
 			const resp = await rpcClient.mod.applyModUpdates({ serverId: server.id, fileNames: names });
-			if (resp.failed.length > 0) {
-				notify.error(`Failed to update ${resp.failed.join(', ')}`);
+			const failedNames = new Set(resp.failed);
+			const retainedUpdates = new Map(
+				mods.filter((m) => failedNames.has(m.fileName) && m.update).map((m) => [m.fileName, m.update!])
+			);
+			if (resp.failed.length === names.length) {
+				notify.error('No mods were updated. Try again.');
+			} else if (resp.failed.length > 0) {
+				notify.info(`Updated ${names.length - resp.failed.length}; ${resp.failed.length} failed. Try again.`);
 			} else {
-				notify.success(`Updated ${names.length} mods`);
+				notify.success(`Updated ${names.length} ${names.length === 1 ? 'mod' : 'mods'}`);
 			}
-			updateCount = 0;
-			await loadMods();
+			await loadMods(retainedUpdates);
+			updateCount = mods.filter(
+				(m) => m.update && !m.update.ignored && m.update.latestVersionId !== m.sourceVersionId
+			).length;
 		} catch (err) {
 			notify.error('Bulk update failed');
 			console.error(err);
 		} finally {
 			applyingUpdates = false;
+			updatingFileNames = [];
 		}
 	}
 
 	async function applyOneUpdate(fileName: string) {
+		if (applyingUpdates) return;
 		applyingUpdates = true;
+		updatingFileNames = [fileName];
 		try {
 			const resp = await rpcClient.mod.applyModUpdates({
 				serverId: server.id,
 				fileNames: [fileName]
 			});
-			if (resp.failed.length > 0) {
-				notify.error(`Failed to update ${resp.failed.join(', ')}`);
+			if (resp.failed.includes(fileName)) {
+				notify.error(`Could not update ${fileName}. Try again.`);
 			} else {
 				notify.success(`Updated ${fileName}`);
 			}
-			// Recompute the cached count from the freshly loaded rows.
+			const failed = resp.failed.includes(fileName);
+			const retainedUpdates = new Map(
+				mods
+					.filter(
+						(m) =>
+							m.update &&
+							(m.fileName !== fileName || failed) &&
+							!m.update.ignored &&
+							m.update.latestVersionId !== m.sourceVersionId
+					)
+					.map((m) => [m.fileName, m.update!] as const)
+			);
+			await loadMods(retainedUpdates);
 			updateCount = mods.filter(
 				(m) => m.update && !m.update.ignored && m.update.latestVersionId !== m.sourceVersionId
 			).length;
-			await loadMods();
 		} catch (err) {
 			notify.error('Update failed');
 			console.error(err);
 		} finally {
 			applyingUpdates = false;
+			updatingFileNames = [];
 		}
+	}
+
+	function isApplyingMod(fileName: string): boolean {
+		return updatingFileNames.includes(fileName);
 	}
 
 	async function dismissOneUpdate(fileName: string) {
@@ -200,8 +236,15 @@
 				fileName,
 				restore: false
 			});
-			updateCount = Math.max(0, updateCount - 1);
-			await loadMods();
+			const retainedUpdates = new Map(
+				mods
+					.filter((m) => m.fileName !== fileName && m.update)
+					.map((m) => [m.fileName, m.update!] as const)
+			);
+			await loadMods(retainedUpdates);
+			updateCount = mods.filter(
+				(m) => m.update && !m.update.ignored && m.update.latestVersionId !== m.sourceVersionId
+			).length;
 		} catch (err) {
 			notify.error('Could not dismiss update');
 			console.error(err);
@@ -216,25 +259,12 @@
 
 	function buildChooseProviderList(): Mod[] {
 		if (chooseProviderAll) {
-			return mods.filter((m) => m.modSource === ModSource.MANUAL);
+			return mods.filter(
+				(m) => m.modSource === ModSource.MANUAL || m.modSource === ModSource.UNSPECIFIED
+			);
 		}
 		if (!chooseProviderFile) return [];
 		return mods.filter((m) => m.fileName === chooseProviderFile);
-	}
-
-	async function setProviderForOne(fileName: string, indexer: number) {
-		try {
-			await rpcClient.mod.ensureModMetadata({
-				serverId: server.id,
-				fileName,
-				indexer
-			});
-			notify.success(`Marked ${fileName} as ${indexer === 1 ? 'Modrinth' : 'CurseForge'}`);
-			await loadMods();
-		} catch (err) {
-			notify.error('Could not set provider');
-			console.error(err);
-		}
 	}
 
 	// Per-row version picker state. We cache the version list per mod so
@@ -253,7 +283,6 @@
 	}
 
 	function sourceLabel(source: ModSource): { text: string; tone: 'default' | 'secondary' | 'outline' } {
-	    console.log(source)
 		switch (source) {
 			case ModSource.MODRINTH:
 				return { text: 'Modrinth', tone: 'default' };
@@ -262,7 +291,9 @@
 			case ModSource.MODPACK:
 				return { text: 'Modpack', tone: 'secondary' };
 			case ModSource.MANUAL:
-				return { text: 'Manual', tone: 'outline' };
+				return { text: 'Needs provider', tone: 'outline' };
+			case ModSource.UNSPECIFIED:
+				return { text: 'Needs provider', tone: 'outline' };
 			default:
 				return { text: 'Unknown', tone: 'outline' };
 		}
@@ -420,6 +451,11 @@
 
 	let visibleMods = $derived.by(() => {
 		let list = mods;
+		if (providerOnly) {
+			list = list.filter(
+				(m) => m.modSource === ModSource.MANUAL || m.modSource === ModSource.UNSPECIFIED
+			);
+		}
 		if (updateOnly) {
 			list = list.filter(
 				(m) =>
@@ -647,9 +683,9 @@
 				</EmptyState>
 			</div>
 		{:else}
-			{#if mods.length > 6}
-				<div class="shrink-0 border-b px-4 py-2.5">
-					<div class="relative max-w-xs">
+			<div class="flex shrink-0 flex-wrap items-center gap-2 border-b px-4 py-2.5">
+				{#if mods.length > 6}
+					<div class="relative min-w-40 max-w-xs flex-1">
 						<Search
 							class="absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
 						/>
@@ -659,12 +695,29 @@
 							bind:value={filterText}
 						/>
 					</div>
-				</div>
-			{/if}
+				{/if}
+				<Button
+					variant={providerOnly ? 'secondary' : 'outline'}
+					size="sm"
+					class="h-8"
+					aria-pressed={providerOnly}
+					onclick={() => (providerOnly = !providerOnly)}
+				>
+					{providerOnly ? 'All providers' : 'Needs provider'}
+				</Button>
+			</div>
 
 			{#if visibleMods.length === 0}
 				<p class="flex min-h-0 flex-1 items-center justify-center text-sm text-muted-foreground">
-					No {dirLabel.toLowerCase()} match "{filterText}"
+					{#if providerOnly && updateOnly}
+						No mods match the selected filters
+					{:else if providerOnly && filterText.trim()}
+						No mods without a provider match "{filterText}"
+					{:else if providerOnly}
+						All mods have a provider
+					{:else}
+						No {dirLabel.toLowerCase()} match "{filterText}"
+					{/if}
 				</p>
 			{:else}
 				<div class="min-h-0 flex-1 overflow-y-auto">
@@ -707,36 +760,45 @@
 										{#if !mod.enabled}
 											<Badge variant="outline" class="text-xs">Disabled</Badge>
 										{/if}
-										<Badge data-src="" variant={src.tone} class="text-[10px]">{src.text}</Badge>
-										{#if hasUpdate && update}
-											<span title="Update available">
-												<CircleArrowUp class="size-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
-											</span>
+										{#if mod.modSource === ModSource.UNSPECIFIED || mod.modSource === ModSource.MANUAL}
+											<button
+												type="button"
+												class="inline-flex h-5 items-center rounded-md border px-2 text-[10px] font-medium transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+												aria-label="Choose a provider for {mod.displayName}"
+												onclick={() => openChooseProvider(mod.fileName)}
+											>
+												{src.text}
+											</button>
+										{:else}
+											<Badge variant={src.tone} class="text-[10px]">{src.text}</Badge>
+										{/if}
+									</div>
+									{#if hasUpdate && update}
+										<div class="mt-1">
 											<Button
 												size="sm"
-												variant="default"
-												class="h-6 gap-1 bg-purple-600 px-2 text-[11px] text-white hover:bg-purple-700 dark:bg-purple-500 dark:hover:bg-purple-600"
+												variant="outline"
+												class="h-7 min-w-0 max-w-full gap-1.5 rounded-full border-status-busy/40 bg-status-busy/5 px-2.5 text-xs text-foreground transition-colors hover:border-status-busy/70 hover:bg-status-busy/10"
 												onclick={() => applyOneUpdate(mod.fileName)}
 												disabled={applyingUpdates}
+												aria-label="Update {mod.displayName} to {update.latestDisplayName || update.latestVersion || 'the latest version'}"
 												title="Update to {update.latestDisplayName || update.latestVersion}"
 											>
-												{#if applyingUpdates}
+												{#if isApplyingMod(mod.fileName)}
 													<Loader2 class="size-3 animate-spin" />
 												{:else}
-													<CircleArrowUp class="size-3" />
+													<CircleArrowUp class="size-3 shrink-0 text-status-busy" />
 												{/if}
-												<span>Update mod</span>
+												<span class="shrink-0 font-medium">Update</span>
 												{#if update.latestVersion || update.latestDisplayName}
-													<span class="opacity-70">
-														→ {update.latestVersion || update.latestDisplayName}
+													<span class="max-w-[min(12rem,35vw)] truncate border-l border-current/15 pl-1.5 text-muted-foreground">
+														{update.latestVersion || update.latestDisplayName}
 													</span>
 												{/if}
 											</Button>
-										{/if}
-									</div>
-									<div
-										class="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-muted-foreground"
-									>
+										</div>
+									{/if}
+									<div class="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-muted-foreground">
 										<span class="truncate font-mono">{mod.fileName}</span>
 										<span class="tabular shrink-0">{formatBytes(Number(mod.fileSize))}</span>
 										{#if mod.uploadedAt}
@@ -747,36 +809,6 @@
 										<p class="mt-1 line-clamp-1 text-xs text-muted-foreground">
 											{mod.modId}{mod.version ? ` ${mod.version}` : ''}
 										</p>
-									{/if}
-									{#if mod.modSource === ModSource.MANUAL}
-										<div class="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-											<span class="text-muted-foreground">Identify as</span>
-											<button
-												type="button"
-												class="rounded border px-1.5 py-0.5 hover:bg-accent/40"
-												onclick={() => setProviderForOne(mod.fileName, 2)}
-												title="Mark this jar as a Modrinth project"
-											>
-												Modrinth
-											</button>
-											<button
-												type="button"
-												class="rounded border px-1.5 py-0.5 hover:bg-accent/40"
-												onclick={() => setProviderForOne(mod.fileName, 1)}
-												title="Mark this jar as a CurseForge project"
-											>
-												CurseForge
-											</button>
-											<button
-												type="button"
-												class="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-accent/40"
-												onclick={() => openChooseProvider(mod.fileName)}
-												title="Run the full ChooseProvider dialog for this jar"
-											>
-												<HelpCircle class="size-3" />
-												Auto-detect...
-											</button>
-										</div>
 									{/if}
 								</div>
 
