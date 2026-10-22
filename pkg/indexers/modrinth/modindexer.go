@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/discohaus/discopanel/pkg/indexers"
 )
@@ -23,6 +24,8 @@ func (m *ModrinthIndexer) SearchMods(ctx context.Context, query, gameVersion, lo
 	if pageSize <= 0 {
 		pageSize = modSearchPageSize
 	}
+	gameVersion = strings.Trim(strings.TrimSpace(gameVersion), "'\"")
+	loader = strings.Trim(strings.TrimSpace(strings.ToLower(loader)), "'\"")
 	var loaders []string
 	if loader != "" {
 		loaders = []string{loader}
@@ -60,6 +63,8 @@ func (m *ModrinthIndexer) GetModVersions(ctx context.Context, projectID, gameVer
 	if m == nil || m.client == nil {
 		return nil, fmt.Errorf("modrinth client not initialized")
 	}
+	gameVersion = strings.Trim(strings.TrimSpace(gameVersion), "'\"")
+	loader = strings.Trim(strings.TrimSpace(strings.ToLower(loader)), "'\"")
 	var loaders []string
 	if loader != "" {
 		loaders = []string{loader}
@@ -79,12 +84,30 @@ func (m *ModrinthIndexer) GetModVersions(ctx context.Context, projectID, gameVer
 	return out, nil
 }
 
+// GetModVersion returns a single published version of a Modrinth project by version ID
+func (m *ModrinthIndexer) GetModVersion(ctx context.Context, projectID, versionID string) (*indexers.ModVersion, error) {
+	if m == nil || m.client == nil {
+		return nil, fmt.Errorf("modrinth client not initialized")
+	}
+	ver, err := m.client.GetVersion(ctx, versionID)
+	if err != nil {
+		return nil, err
+	}
+	if ver == nil {
+		return nil, fmt.Errorf("version %q not found", versionID)
+	}
+	mv := modrinthVersionToModVersion(ver)
+	return &mv, nil
+}
+
 // LatestVersionForHash asks Modrinth for the latest version matching a single file hash.
 // algo must be "sha1" or "sha512"; empty defaults to sha1.
 func (m *ModrinthIndexer) LatestVersionForHash(ctx context.Context, hash, algo, gameVersion, loader string) (*indexers.ModVersion, error) {
 	if hash == "" {
 		return nil, nil
 	}
+	gameVersion = strings.Trim(strings.TrimSpace(gameVersion), "'\"")
+	loader = strings.Trim(strings.TrimSpace(strings.ToLower(loader)), "'\"")
 	if algo == "" {
 		algo = "sha1"
 	}

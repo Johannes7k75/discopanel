@@ -40,6 +40,7 @@ type Config struct {
 	Telemetry   TelemetryConfig   `mapstructure:"telemetry" json:"telemetry"`
 	Support     SupportConfig     `mapstructure:"support" json:"support"`
 	Index       IndexConfig       `mapstructure:"index" json:"index"`
+	DevMode     DevModeConfig     `mapstructure:"dev_mode" json:"dev_mode"`
 }
 
 // Hourly heartbeat to the discohaus hub
@@ -56,6 +57,31 @@ type SupportConfig struct {
 type IndexConfig struct {
 	BaseURL string `mapstructure:"base_url" json:"base_url"` // Upstream index origin, DISCOHAUS_INDEX_BASE_URL overrides it
 	Enabled bool   `mapstructure:"enabled" json:"enabled"`   // Routes every upstream through the index
+}
+
+// Local-development bootstrap, seeds a user and starter server on first run
+type DevModeConfig struct {
+	Enabled bool          `mapstructure:"enabled" json:"enabled"` // Opt-in, no effect unless explicitly turned on
+	User    *DevModeUser  `mapstructure:"user" json:"user"`       // Optional, created when set
+	Server  *DevModeServer `mapstructure:"server" json:"server"`   // Optional, created when set
+}
+
+// Credentials and roles for the dev mode bootstrap user
+type DevModeUser struct {
+	Username string `mapstructure:"username" json:"username"`
+	Password string `mapstructure:"password" json:"password" alias:"secret"`
+	Email    string `mapstructure:"email" json:"email"`
+	Admin    bool   `mapstructure:"admin" json:"admin"` // Assigns the admin role
+}
+
+// Spec for the dev mode bootstrap server. mc_version: "latest" pulls from Mojang manifest
+type DevModeServer struct {
+	Name      string `mapstructure:"name" json:"name"`
+	ModLoader string `mapstructure:"mod_loader" json:"mod_loader"` // fabric, forge, vanilla, paper, quilt, neoforge
+	McVersion string `mapstructure:"mc_version" json:"mc_version"` // Specific version, or "latest"
+	Port      int32  `mapstructure:"port" json:"port"`             // Zero picks 25565
+	Memory    int32  `mapstructure:"memory" json:"memory"`         // Megabytes, zero picks 4096
+	AutoStart bool   `mapstructure:"auto_start" json:"auto_start"` // Start container during panel boot
 }
 
 // Hub set env on hosted panels, wins over the file
@@ -354,6 +380,9 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("support.base_url", DefaultSupportBaseURL)
 	v.SetDefault("index.base_url", DefaultIndexBaseURL)
 	v.SetDefault("index.enabled", true)
+
+	// Dev mode defaults, every section off unless explicitly enabled
+	v.SetDefault("dev_mode.enabled", false)
 
 	// Upload defaults
 	v.SetDefault("upload.session_ttl", 240)                // 4 hours (in minutes)

@@ -30,6 +30,8 @@ func (f *FuegoIndexer) SearchMods(ctx context.Context, query, gameVersion, loade
 	if f == nil || f.client == nil {
 		return nil, 0, fmt.Errorf("fuego client not initialized")
 	}
+	gameVersion = strings.Trim(strings.TrimSpace(gameVersion), "'\"")
+	loader = strings.Trim(strings.TrimSpace(strings.ToLower(loader)), "'\"")
 	pageSize := limit
 	if pageSize <= 0 {
 		pageSize = modSearchPageSize
@@ -67,7 +69,7 @@ func (f *FuegoIndexer) GetMod(ctx context.Context, projectID string) (*indexers.
 	return &res, nil
 }
 
-// GetModVersions returns the files of a CurseForge mod project, newest first
+// GetModVersions returns the newest page of files of a CurseForge mod project
 func (f *FuegoIndexer) GetModVersions(ctx context.Context, projectID, gameVersion, loader string) ([]indexers.ModVersion, error) {
 	if f == nil || f.client == nil {
 		return nil, fmt.Errorf("fuego client not initialized")
@@ -76,8 +78,10 @@ func (f *FuegoIndexer) GetModVersions(ctx context.Context, projectID, gameVersio
 	if err != nil {
 		return nil, fmt.Errorf("invalid curseforge project id %q: %w", projectID, err)
 	}
+	gameVersion = strings.Trim(strings.TrimSpace(gameVersion), "'\"")
+	loader = strings.Trim(strings.TrimSpace(strings.ToLower(loader)), "'\"")
 	lt := modLoaderForSearch(loader)
-	files, err := f.client.GetModpackFiles(ctx, id, gameVersion, lt)
+	files, err := f.client.GetModFilesPage(ctx, id, gameVersion, lt)
 	if err != nil {
 		return nil, err
 	}
@@ -88,8 +92,38 @@ func (f *FuegoIndexer) GetModVersions(ctx context.Context, projectID, gameVersio
 	return out, nil
 }
 
-// LatestVersionForHash resolves a single hash via the fingerprint API; only murmur2 is supported here
+// GetModVersion returns a single file/version of a CurseForge mod project by file ID
+func (f *FuegoIndexer) GetModVersion(ctx context.Context, projectID, versionID string) (*indexers.ModVersion, error) {
+	if f == nil || f.client == nil {
+		return nil, fmt.Errorf("fuego client not initialized")
+	}
+	modID, err := strconv.Atoi(projectID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid curseforge project id %q: %w", projectID, err)
+	}
+	fileID, err := strconv.Atoi(versionID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid curseforge version id %q: %w", versionID, err)
+	}
+	file, err := f.client.GetFile(ctx, modID, fileID)
+	if err != nil {
+		return nil, err
+	}
+	if file == nil {
+		return nil, fmt.Errorf("file %d not found on project %d", fileID, modID)
+	}
+	if dlURL, err := f.client.ResolveDownloadURL(ctx, modID, file); err == nil && dlURL != "" {
+		file.DownloadURL = dlURL
+	}
+	mv := cfFileToModVersion(file, modID)
+	return &mv, nil
+}
+
+// LatestVersionForHash resolves a single hash via the fingerprint API, then queries the project's
+// files to find the latest version matching the server's gameVersion and loader.
 func (f *FuegoIndexer) LatestVersionForHash(ctx context.Context, hash, algo, gameVersion, loader string) (*indexers.ModVersion, error) {
+	gameVersion = strings.Trim(strings.TrimSpace(gameVersion), "'\"")
+	loader = strings.Trim(strings.TrimSpace(strings.ToLower(loader)), "'\"")
 	if algo != "murmur2" {
 		return nil, fmt.Errorf("curseforge only supports murmur2 fingerprint lookup, got %q", algo)
 	}
@@ -104,12 +138,31 @@ func (f *FuegoIndexer) LatestVersionForHash(ctx context.Context, hash, algo, gam
 	if len(matches) == 0 {
 		return nil, nil
 	}
+	modID := matches[0].File.ModID
 	lt := modLoaderForSearch(loader)
-	best := bestCFFile(matches, gameVersion, lt)
-	if best == nil {
-		return nil, nil
+	files, err := f.client.GetModFilesPage(ctx, modID, gameVersion, lt)
+	if err != nil {
+		return nil, err
 	}
-	v := cfFileToModVersion(best, best.ModID)
+	if len(files) == 0 {
+		best := bestCFFile(matches, gameVersion, lt)
+		if best == nil {
+			return nil, nil
+		}
+		v := cfFileToModVersion(best, modID)
+		return &v, nil
+	}
+	// Files are returned newest first. Pick the newest file.
+	best := &files[0]
+	for i := 1; i < len(files); i++ {
+		if files[i].FileDate.After(best.FileDate) {
+			best = &files[i]
+		}
+	}
+	if dlURL, err := f.client.ResolveDownloadURL(ctx, modID, best); err == nil && dlURL != "" {
+		best.DownloadURL = dlURL
+	}
+	v := cfFileToModVersion(best, modID)
 	return &v, nil
 }
 
@@ -224,18 +277,48 @@ func cfModToSearchResult(m *Modpack) indexers.ModSearchResult {
 
 func cfFileToModVersion(f *File, modID int) indexers.ModVersion {
 	algo, sum := f.BestHash()
+	rel := "release"
+	switch f.ReleaseType {
+	case 2:
+		rel = "beta"
+	case 3:
+		rel = "alpha"
+	}
+	var gameVersions []string
+	var loaders []string
+	for _, gv := range f.GameVersions {
+		lower := strings.ToLower(gv)
+		switch lower {
+		case "forge", "fabric", "quilt", "neoforge":
+			loaders = append(loaders, lower)
+		default:
+			gameVersions = append(gameVersions, gv)
+		}
+	}
+	deps := make([]string, 0, len(f.Dependencies))
+	for _, d := range f.Dependencies {
+		if d.RelationType == RelationRequiredDependency && d.ModID > 0 {
+			deps = append(deps, strconv.Itoa(d.ModID))
+		}
+	}
+	dlURL := f.DownloadURL
+	if dlURL == "" {
+		dlURL = CDNDownloadURL(f.ID, f.FileName)
+	}
 	return indexers.ModVersion{
 		VersionID:    strconv.Itoa(f.ID),
 		DisplayName:  f.DisplayName,
 		VersionNum:   f.DisplayName,
-		ReleaseType:  strconv.Itoa(f.ReleaseType),
+		ReleaseType:  rel,
 		FileDate:     f.FileDate.UTC().Format(time.RFC3339),
 		Downloads:    f.DownloadCount,
-		DownloadURL:  f.DownloadURL,
+		DownloadURL:  dlURL,
 		FileName:     f.FileName,
 		Hash:         sum,
 		HashAlgo:     algo,
-		GameVersions: f.GameVersions,
+		Dependencies: deps,
+		GameVersions: gameVersions,
+		Loaders:      loaders,
 	}
 }
 

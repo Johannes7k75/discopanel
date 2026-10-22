@@ -14,6 +14,7 @@ export interface ModInstallItem {
 	title: string;
 	indexer: number;
 	versionId: string;
+	fileName?: string;
 	status: ModInstallStatus;
 }
 

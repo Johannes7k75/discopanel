@@ -146,12 +146,15 @@
 		}
 	});
 
-	// When the store finishes, refresh the parent list so the user
-	// sees the freshly installed jars.
+	// When the store transitions from active to finished, refresh the
+	// parent list once so the user sees the freshly installed jars.
+	let wasInstalling = false;
 	$effect(() => {
-		if (modInstall.active) return;
-		if (modInstall.total === 0) return;
-		onInstalled?.();
+		const active = modInstall.active;
+		if (wasInstalling && !active && modInstall.total > 0) {
+			untrack(() => onInstalled?.());
+		}
+		wasInstalling = active;
 	});
 
 	function loaderNameForServer(loader: number): string {
@@ -237,11 +240,11 @@
 		}
 	}
 
-	async function fetchVersions(projectId: string): Promise<VersionHit[]> {
+	async function fetchVersions(projectId: string, fromIndexer: ModIndexer = indexer): Promise<VersionHit[]> {
 		if (versionsByProject[projectId]) return versionsByProject[projectId];
 		const resp = await rpcClient.mod.getModVersions({
 			serverId: server.id,
-			indexer,
+			indexer: fromIndexer,
 			projectId,
 			gameVersion: server.mcVersion || '',
 			loader: serverLoaderName
@@ -267,16 +270,17 @@
 			notify.info(`${project.title} is already in the list`);
 			return false;
 		}
+		const targetIndexer = indexer;
 		loadingVersionFor = project.projectId;
 		try {
-			const versions = await fetchVersions(project.projectId);
+			const versions = await fetchVersions(project.projectId, targetIndexer);
 			const picked = pickDefaultVersion(versions);
 			if (!picked) {
 				notify.warning(`${project.title} has no downloadable versions`);
 				return false;
 			}
 			const item: InstallQueueItem = {
-				indexer,
+				indexer: targetIndexer,
 				projectId: project.projectId,
 				title: project.title,
 				iconUrl: project.iconUrl,
@@ -287,7 +291,7 @@
 				dependencies: picked.dependencies
 			};
 			modInstall.addToQueue(item);
-			resolveDepProjects(picked.dependencies);
+			resolveDepProjects(picked.dependencies, targetIndexer);
 			return true;
 		} catch (err) {
 			notify.error(`Could not queue ${project.title}`);
@@ -307,25 +311,7 @@
 		try {
 			const meta = depProjects[depProjectId];
 			const name = meta?.title || depProjectId;
-			const resp = await rpcClient.mod.getModVersions({
-				serverId: server.id,
-				indexer: fromIndexer,
-				projectId: depProjectId,
-				gameVersion: server.mcVersion || '',
-				loader: serverLoaderName
-			});
-			const versions = (resp.versions || []).map((v) => ({
-				versionId: v.versionId,
-				displayName: v.displayName,
-				versionNumber: v.versionNumber,
-				releaseType: v.releaseType,
-				fileDate: v.fileDate as Timestamp | undefined,
-				downloads: v.downloads,
-				fileName: v.fileName,
-				dependencies: v.dependencies || [],
-				gameVersions: v.gameVersions || [],
-				loaders: v.loaders || []
-			}));
+			const versions = await fetchVersions(depProjectId, fromIndexer);
 			const picked = pickDefaultVersion(versions);
 			if (!picked) {
 				notify.warning(`${name} has no downloadable versions`);
@@ -342,6 +328,7 @@
 				fileName: picked.fileName,
 				dependencies: picked.dependencies
 			});
+			resolveDepProjects(picked.dependencies, fromIndexer);
 			notify.success(`Added ${name}`);
 		} catch (err) {
 			notify.error('Could not add dependency');
@@ -351,7 +338,7 @@
 		}
 	}
 
-	async function resolveDepProjects(ids: string[]) {
+	async function resolveDepProjects(ids: string[], fromIndexer: ModIndexer = indexer) {
 		const toFetch: string[] = [];
 		for (const id of ids) {
 			if (depProjects[id] !== undefined) continue;
@@ -363,7 +350,7 @@
 			const results = await Promise.all(
 				toFetch.map((id) =>
 					rpcClient.mod
-						.getProject({ serverId: server.id, indexer, projectId: id })
+						.getProject({ serverId: server.id, indexer: fromIndexer, projectId: id })
 						.catch(() => null)
 				)
 			);
@@ -408,7 +395,9 @@
 	);
 
 	async function changeVersionInQueue(projectId: string, versionId: string) {
-		const versions = versionsByProject[projectId] || (await fetchVersions(projectId));
+		const queued = queue.find((q) => q.projectId === projectId);
+		const targetIndexer = queued?.indexer ?? indexer;
+		const versions = versionsByProject[projectId] || (await fetchVersions(projectId, targetIndexer));
 		const picked = versions.find((v) => v.versionId === versionId);
 		if (!picked) return;
 		modInstall.updateInQueue(projectId, {
@@ -418,17 +407,19 @@
 			fileName: picked.fileName,
 			dependencies: picked.dependencies
 		});
-		resolveDepProjects(picked.dependencies);
+		resolveDepProjects(picked.dependencies, targetIndexer);
 	}
 
 	async function installAll() {
-		if (queue.length === 0) return;
+		const toInstall = pendingQueue;
+		if (toInstall.length === 0) return;
 		modInstall.start(
-			queue.map((m) => ({
+			toInstall.map((m) => ({
 				projectId: m.projectId,
 				title: m.title,
 				indexer: m.indexer as number,
-				versionId: m.versionId
+				versionId: m.versionId,
+				fileName: m.fileName
 			}))
 		);
 		const concurrency = 4;
@@ -443,7 +434,8 @@
 						serverId: server.id,
 						indexer: m.indexer as ModIndexer,
 						projectId: m.projectId,
-						versionId: m.versionId
+						versionId: m.versionId,
+						fileName: m.fileName || ''
 					});
 					modInstall.setStatus(m.projectId, 'done');
 				} catch (err) {

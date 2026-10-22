@@ -16,6 +16,7 @@ import (
 	"github.com/discohaus/discopanel/internal/alias"
 	"github.com/discohaus/discopanel/internal/command"
 	storage "github.com/discohaus/discopanel/internal/db"
+	"github.com/discohaus/discopanel/internal/devmode"
 	"github.com/discohaus/discopanel/internal/docker"
 	"github.com/discohaus/discopanel/internal/lifecycle"
 	"github.com/discohaus/discopanel/internal/memlimit"
@@ -105,6 +106,17 @@ func main() {
 	defer store.Close()
 
 	ctx := context.Background()
+
+	// Dev mode bootstrap, opt-in via dev_mode.enabled in the config file
+	if err := devmode.Bootstrap(ctx, log, &cfg.DevMode, store, cfg.Storage.DataDir); err != nil {
+		log.Error("Dev mode bootstrap failed: %v", err)
+	} else if cfg.DevMode.Enabled && cfg.DevMode.User != nil {
+		fmt.Fprintf(os.Stderr, "\n=======================================================================\n")
+		fmt.Fprintf(os.Stderr, "DEV MODE LOGIN\n")
+		fmt.Fprintf(os.Stderr, "username: %s\n", cfg.DevMode.User.Username)
+		fmt.Fprintf(os.Stderr, "password: %s\n", cfg.DevMode.User.Password)
+		fmt.Fprintf(os.Stderr, "=======================================================================\n\n")
+	}
 
 	// Initialize Docker client with configuration
 	dockerClient, err := docker.NewClient(cfg.Docker.Host, log, docker.ClientConfig{

@@ -3,7 +3,6 @@ package provisioner
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
@@ -44,6 +43,12 @@ func TestWriteReadModMetadata_CurseForge(t *testing.T) {
 	}
 	if out.URL != m.URL {
 		t.Errorf("url lost: %s", out.URL)
+	}
+	if len(out.MCVersions) != 2 || out.MCVersions[0] != "1.20.1" || out.MCVersions[1] != "1.20.2" {
+		t.Errorf("mc versions lost: %+v", out.MCVersions)
+	}
+	if len(out.Loaders) != 1 || out.Loaders[0] != "fabric" {
+		t.Errorf("loaders lost: %+v", out.Loaders)
 	}
 }
 
@@ -135,12 +140,8 @@ func TestRenderModMetadata_Stable(t *testing.T) {
 	if a != b {
 		t.Errorf("render not stable:\n%s\nvs\n%s", a, b)
 	}
-	// Quote a value containing a quote to make sure escaping is used
-	m.DisplayName = `name with "quote" and \ backslash`
-	if !strings.Contains(RenderModMetadata(m), `\"`) {
-		t.Errorf("expected escaped quote in render: %s", m.DisplayName)
-	}
-	// Ensure an artifact file with quote gets written + read back losslessly
+	// Ensure values containing quotes, single quotes, and backslashes round-trip losslessly
+	m.DisplayName = `name with "quote", 'single', and \ backslash`
 	dataPath := t.TempDir()
 	if err := WriteModMetadata(dataPath, m); err != nil {
 		t.Fatalf("write: %v", err)
@@ -152,9 +153,47 @@ func TestRenderModMetadata_Stable(t *testing.T) {
 	if out.DisplayName != m.DisplayName {
 		t.Errorf("quoted display name lost: got %q want %q", out.DisplayName, m.DisplayName)
 	}
-	// os.WriteFile content exists
 	if _, err := os.Stat(MetadataPath(dataPath, "sodium")); err != nil {
 		t.Errorf("file should exist: %v", err)
+	}
+}
+
+// Verifies parsing of an upstream Packwiz / Prism Launcher .pw.toml where
+// CurseForge IDs are integers and lines carry inline TOML comments.
+func TestReadModMetadata_ExternalPackwizFormat(t *testing.T) {
+	dataPath := t.TempDir()
+	raw := `name = "JEI" # inline comment
+filename = "jei-1.20.1.jar"
+side = "both"
+
+[download]
+hash-format = "sha1"
+hash = "abcdef123456"
+mode = "metadata:curseforge"
+
+[update]
+[update.curseforge]
+file-id = 987654
+project-id = 238222
+`
+	if err := os.MkdirAll(filepath.Dir(MetadataPath(dataPath, "jei")), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(MetadataPath(dataPath, "jei"), []byte(raw), 0o644); err != nil {
+		t.Fatalf("write raw: %v", err)
+	}
+	out, err := ReadModMetadata(dataPath, "jei")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if out.DisplayName != "JEI" {
+		t.Errorf("display name: got %q want JEI", out.DisplayName)
+	}
+	if out.Platform != "curseforge" || out.Source != v1.ModSource_MOD_SOURCE_CURSEFORGE {
+		t.Errorf("platform/source: got %q / %v", out.Platform, out.Source)
+	}
+	if out.ProjectID != "238222" || out.VersionID != "987654" {
+		t.Errorf("integer CurseForge IDs not parsed: project=%q version=%q", out.ProjectID, out.VersionID)
 	}
 }
 
@@ -203,5 +242,43 @@ func TestReadModMetadata_InfersSource(t *testing.T) {
 	}
 	if out.Source != v1.ModSource_MOD_SOURCE_CURSEFORGE {
 		t.Errorf("curseforge source not inferred: got %v want CURSEFORGE", out.Source)
+	}
+}
+
+// Verifies that UpdateIgnored round-trips correctly via x-disco-update-ignored.
+func TestWriteReadModMetadata_UpdateIgnored(t *testing.T) {
+	dataPath := t.TempDir()
+	m := ModMetadata{
+		Slug:          "sodium",
+		DisplayName:   "Sodium",
+		Platform:      "modrinth",
+		ProjectID:     "AANobbMI",
+		VersionID:     "123",
+		Hash:          "abc",
+		HashAlgo:      "sha1",
+		UpdateIgnored: true,
+	}
+	if err := WriteModMetadata(dataPath, m); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	out, err := ReadModMetadata(dataPath, "sodium")
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if !out.UpdateIgnored {
+		t.Errorf("expected UpdateIgnored to be true, got false")
+	}
+
+	// Update to false
+	m.UpdateIgnored = false
+	if err := WriteModMetadata(dataPath, m); err != nil {
+		t.Fatalf("write false: %v", err)
+	}
+	out, err = ReadModMetadata(dataPath, "sodium")
+	if err != nil {
+		t.Fatalf("read false: %v", err)
+	}
+	if out.UpdateIgnored {
+		t.Errorf("expected UpdateIgnored to be false, got true")
 	}
 }

@@ -459,8 +459,15 @@ func (s *ModService) placeModWithOrigin(ctx context.Context, server *v1.Server, 
 	}
 	modPath := filepath.Join(modsDir, name)
 	if err := os.Rename(srcPath, modPath); err != nil {
-		if err := files.CopyFile(srcPath, modPath); err != nil {
+		tmpDest := filepath.Join(modsDir, "."+name+".tmp")
+		if err := files.CopyFile(srcPath, tmpDest); err != nil {
+			os.Remove(tmpDest)
 			s.log.Error("Failed to move mod file: %v", err)
+			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("failed to save mod"))
+		}
+		if err := os.Rename(tmpDest, modPath); err != nil {
+			os.Remove(tmpDest)
+			s.log.Error("Failed to finalize mod file: %v", err)
 			return nil, nil, connect.NewError(connect.CodeInternal, errors.New("failed to save mod"))
 		}
 		os.Remove(srcPath)
@@ -471,10 +478,6 @@ func (s *ModService) placeModWithOrigin(ctx context.Context, server *v1.Server, 
 		return nil, nil, connect.NewError(connect.CodeInternal, errors.New("mod installed but its disabled copy could not be removed"))
 	}
 
-	// Persist the indexer metadata next to the jar before recording the
-	// activity, so a partial write here never leaves a tombstone.
-	s.writeMetadata(server, name, origin)
-
 	// When the caller did not supply a hash (e.g. a manual upload that
 	// adoption already fingerprinted, or the InstallMod path), compute
 	// one now so update checks can diff without re-downloading.
@@ -484,6 +487,10 @@ func (s *ModService) placeModWithOrigin(ctx context.Context, server *v1.Server, 
 			origin.HashAlgo = "sha1"
 		}
 	}
+
+	// Persist the indexer metadata next to the jar before recording the
+	// activity, so a partial write here never leaves a tombstone.
+	s.writeMetadata(server, name, origin)
 
 	s.rec.Record(ctx, server.Id, v1.ServerActionKind_SERVER_ACTION_KIND_MOD_INSTALL, attrs, "installed mod %s", name)
 

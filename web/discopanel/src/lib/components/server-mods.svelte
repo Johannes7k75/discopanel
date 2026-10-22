@@ -72,11 +72,16 @@
 		modsDirectoryFor(server.modLoader).then((dir) => (modsDirectory = dir));
 	});
 
+	// Cached update offers keyed by fileName so loadMods() does not wipe
+	// the results of CheckModUpdates.
+	let updatesByFile = $state<Record<string, Mod['update']>>({});
+
 	// Reset state when server changes
 	$effect(() => {
 		if (server.id !== previousServerId) {
 			previousServerId = server.id;
 			mods = [];
+			updatesByFile = {};
 			loading = true;
 			uploading = false;
 			filterText = '';
@@ -97,7 +102,16 @@
 		try {
 			loading = true;
 			const response = await rpcClient.mod.listMods({ serverId: server.id });
-			mods = response.mods;
+			mods = response.mods.map((m) => {
+				const cached = updatesByFile[m.fileName];
+				if (cached && !m.update?.ignored && cached.latestVersionId !== m.sourceVersionId) {
+					m.update = cached;
+				}
+				return m;
+			});
+			updateCount = mods.filter(
+				(m) => m.update && !m.update.ignored && m.update.latestVersionId !== m.sourceVersionId
+			).length;
 		} catch {
 			if (canHaveMods()) {
 				notify.error('Failed to load mods');
@@ -126,6 +140,13 @@
 		checkingUpdates = true;
 		try {
 			const resp = await rpcClient.mod.checkModUpdates({ serverId: server.id });
+			const nextUpdates: Record<string, Mod['update']> = {};
+			for (const m of resp.mods) {
+				if (m.update) {
+					nextUpdates[m.fileName] = m.update;
+				}
+			}
+			updatesByFile = nextUpdates;
 			updateCount = resp.mods.length;
 			updateCheckAt = Date.now();
 			if (resp.mods.length === 0) {
@@ -153,12 +174,19 @@
 		applyingUpdates = true;
 		try {
 			const resp = await rpcClient.mod.applyModUpdates({ serverId: server.id, fileNames: names });
+			const failedSet = new Set(resp.failed);
+			const nextUpdates = { ...updatesByFile };
+			for (const name of names) {
+				if (!failedSet.has(name)) {
+					delete nextUpdates[name];
+				}
+			}
+			updatesByFile = nextUpdates;
 			if (resp.failed.length > 0) {
 				notify.error(`Failed to update ${resp.failed.join(', ')}`);
 			} else {
 				notify.success(`Updated ${names.length} mods`);
 			}
-			updateCount = 0;
 			await loadMods();
 		} catch (err) {
 			notify.error('Bulk update failed');
@@ -178,12 +206,11 @@
 			if (resp.failed.length > 0) {
 				notify.error(`Failed to update ${resp.failed.join(', ')}`);
 			} else {
+				const nextUpdates = { ...updatesByFile };
+				delete nextUpdates[fileName];
+				updatesByFile = nextUpdates;
 				notify.success(`Updated ${fileName}`);
 			}
-			// Recompute the cached count from the freshly loaded rows.
-			updateCount = mods.filter(
-				(m) => m.update && !m.update.ignored && m.update.latestVersionId !== m.sourceVersionId
-			).length;
 			await loadMods();
 		} catch (err) {
 			notify.error('Update failed');
@@ -200,7 +227,9 @@
 				fileName,
 				restore: false
 			});
-			updateCount = Math.max(0, updateCount - 1);
+			const nextUpdates = { ...updatesByFile };
+			delete nextUpdates[fileName];
+			updatesByFile = nextUpdates;
 			await loadMods();
 		} catch (err) {
 			notify.error('Could not dismiss update');
@@ -224,12 +253,17 @@
 
 	async function setProviderForOne(fileName: string, indexer: number) {
 		try {
-			await rpcClient.mod.ensureModMetadata({
+			const resp = await rpcClient.mod.ensureModMetadata({
 				serverId: server.id,
 				fileName,
 				indexer
 			});
-			notify.success(`Marked ${fileName} as ${indexer === 1 ? 'Modrinth' : 'CurseForge'}`);
+			const provider = indexer === 1 ? 'CurseForge' : 'Modrinth';
+			if (resp.adopted) {
+				notify.success(`Identified ${fileName} as a ${provider} project`);
+			} else {
+				notify.warning(`Could not identify ${fileName} on ${provider}`);
+			}
 			await loadMods();
 		} catch (err) {
 			notify.error('Could not set provider');
@@ -253,7 +287,6 @@
 	}
 
 	function sourceLabel(source: ModSource): { text: string; tone: 'default' | 'secondary' | 'outline' } {
-	    console.log(source)
 		switch (source) {
 			case ModSource.MODRINTH:
 				return { text: 'Modrinth', tone: 'default' };
@@ -847,7 +880,7 @@
 	{server}
 	installedMods={mods}
 	onClose={() => (addDialogOpen = false)}
-	onInstalled={() => loadMods()}
+	onInstalled={loadMods}
 />
 
 <ChooseProviderDialog
@@ -855,7 +888,7 @@
 	{server}
 	mods={buildChooseProviderList()}
 	onClose={() => (chooseProviderOpen = false)}
-	onAdopted={() => loadMods()}
+	onAdopted={loadMods}
 />
 
 <ChangeVersionDialog
@@ -863,7 +896,14 @@
 	{server}
 	mod={changeVersionMod}
 	onClose={() => (changeVersionMod = null)}
-	onChanged={() => loadMods()}
+	onChanged={() => {
+		if (changeVersionMod) {
+			const nextUpdates = { ...updatesByFile };
+			delete nextUpdates[changeVersionMod.fileName];
+			updatesByFile = nextUpdates;
+		}
+		loadMods();
+	}}
 />
 
 <ModInstallToast onExpand={() => (addDialogOpen = true)} />

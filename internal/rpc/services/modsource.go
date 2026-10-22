@@ -54,13 +54,35 @@ func adoptedOriginFromMatch(m indexers.ModMatch, modID, displayName string) ModO
 
 // sourceForPlatform maps a platform name onto the proto enum.
 func sourceForPlatform(platform string) v1.ModSource {
-	switch platform {
-	case "curseforge":
+	switch strings.ToLower(platform) {
+	case "curseforge", "fuego":
 		return v1.ModSource_MOD_SOURCE_CURSEFORGE
 	case "modrinth":
 		return v1.ModSource_MOD_SOURCE_MODRINTH
 	}
 	return v1.ModSource_MOD_SOURCE_MANUAL
+}
+
+// canonicalPlatform maps a proto ModIndexer to its canonical platform string and ModSource.
+func canonicalPlatform(idx v1.ModIndexer) (string, v1.ModSource) {
+	switch idx {
+	case v1.ModIndexer_MOD_INDEXER_CURSEFORGE:
+		return "curseforge", v1.ModSource_MOD_SOURCE_CURSEFORGE
+	case v1.ModIndexer_MOD_INDEXER_MODRINTH:
+		return "modrinth", v1.ModSource_MOD_SOURCE_MODRINTH
+	}
+	return "", v1.ModSource_MOD_SOURCE_MANUAL
+}
+
+// platformForSource maps a ModSource enum back to its canonical platform string.
+func platformForSource(src v1.ModSource) string {
+	switch src {
+	case v1.ModSource_MOD_SOURCE_CURSEFORGE:
+		return "curseforge"
+	case v1.ModSource_MOD_SOURCE_MODRINTH:
+		return "modrinth"
+	}
+	return ""
 }
 
 // hashAlgoPlatform returns the platform implied by a hash algorithm
@@ -82,8 +104,14 @@ func (s *ModService) writeMetadata(server *v1.Server, fileName string, o ModOrig
 	}
 	slug := provisioner.SlugForFile(fileName)
 	platform := o.Platform
-	if platform == "" {
-		platform = hashAlgoPlatform(o.HashAlgo)
+	if platform == "" || platform == "fuego" {
+		if o.Source == v1.ModSource_MOD_SOURCE_CURSEFORGE {
+			platform = "curseforge"
+		} else if o.Source == v1.ModSource_MOD_SOURCE_MODRINTH {
+			platform = "modrinth"
+		} else {
+			platform = hashAlgoPlatform(o.HashAlgo)
+		}
 	}
 	m := provisioner.ModMetadata{
 		Slug:        slug,
@@ -181,6 +209,13 @@ func adoptFromMetadata(server *v1.Server, fileName string, m *v1.Mod) {
 	}
 	if m.SourceHashAlgo == "" {
 		m.SourceHashAlgo = meta.HashAlgo
+	}
+	if meta.UpdateIgnored {
+		if m.Update == nil {
+			m.Update = &v1.ModUpdate{FileName: m.FileName, Ignored: true}
+		} else {
+			m.Update.Ignored = true
+		}
 	}
 }
 
@@ -290,6 +325,8 @@ func cfOriginFromMatch(
 	hash, algo, fileName string,
 ) ModOrigin {
 	o := adoptedOriginFromMatch(match, "", modDisplayName(fileName))
+	o.Source = v1.ModSource_MOD_SOURCE_CURSEFORGE
+	o.Platform = "curseforge"
 	if project, err := idx.GetMod(ctx, match.ProjectID); err == nil && project != nil {
 		o.DisplayName = project.Title
 		if project.Slug != "" {

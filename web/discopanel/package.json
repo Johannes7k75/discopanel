@@ -67,5 +67,10 @@
 		"@connectrpc/connect-web": "^2.1.0",
 		"d3-scale": "^4.0.2",
 		"monaco-editor": "^0.52.2"
+	},
+	"allowScripts": {
+		"@bufbuild/buf@1.61.0": true,
+		"esbuild@0.27.1": true,
+		"esbuild@0.25.12": true
 	}
 }

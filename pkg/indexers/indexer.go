@@ -99,6 +99,7 @@ type ModIndexer interface {
 	SearchMods(ctx context.Context, query, gameVersion, loader string, offset, limit int) ([]ModSearchResult, int, error)
 	GetMod(ctx context.Context, projectID string) (*ModSearchResult, error)
 	GetModVersions(ctx context.Context, projectID, gameVersion, loader string) ([]ModVersion, error)
+	GetModVersion(ctx context.Context, projectID, versionID string) (*ModVersion, error)
 	// LatestVersionForHash returns the newest version whose file matches the given hash,
 	// optionally filtered to one game version + loader and one release channel.
 	LatestVersionForHash(ctx context.Context, hash, algo, gameVersion, loader string) (*ModVersion, error)
