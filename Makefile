@@ -30,7 +30,7 @@ run:
 	@trap 'echo "Stopping all processes..."; kill $$(jobs -p) 2>/dev/null; wait; exit' INT TERM; \
 	cd $(FRONTEND_DIR) && npm run dev & \
 	FRONTEND_PID=$$!; \
-	go run cmd/discopanel/main.go & \
+	./scripts/dev-backend-watch.sh & \
 	BACKEND_PID=$$!; \
 	wait $$BACKEND_PID $$FRONTEND_PID
 

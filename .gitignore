@@ -453,3 +453,5 @@ docs/discopanel/public/schemav1.yaml
 
 env/
 
+# Local orchestration state
+.slim/deepwork/
