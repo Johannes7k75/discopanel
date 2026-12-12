@@ -103,6 +103,23 @@ index:
   enabled: true  # false = direct upstream requests, CurseForge API key required
   base_url: "https://index.discohaus.app"  # DISCOHAUS_INDEX_BASE_URL overrides and enables the index
 
+# Local-development bootstrap. Opt-in, intended only for dev/test installs.
+# Skips any user or server that already exists, so re-running is safe.
+dev_mode:
+  enabled: false
+  # user:
+  #   username: "dev"
+  #   password: "dev"
+  #   email: "dev@localhost"
+  #   admin: true
+  # server:
+  #   name: "dev-server"
+  #   mod_loader: "fabric"   # fabric, forge, vanilla, paper, quilt, neoforge
+  #   mc_version: "latest"   # specific version, or "latest"
+  #   port: 25565           # 0 picks 25565
+  #   memory: 4096          # megabytes, 0 picks 4096
+  #   auto_start: true      # start on panel boot
+
 # Module configuration
 module:
   enabled: true
