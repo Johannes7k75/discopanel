@@ -1,10 +1,11 @@
-.PHONY: dev prod clean build build-frontend run deps test fmt lint check help kill-dev image dev-docker dev-auth proto proto-clean proto-lint proto-format proto-breaking gen dev-docs schema migrate-diff migrate-new migrate-hash migrate-validate migrate-status
+.PHONY: dev prod clean build build-frontend build-cli run deps test fmt lint check help kill-dev image dev-docker dev-auth proto proto-clean proto-lint proto-format proto-breaking gen dev-docs schema migrate-diff migrate-new migrate-hash migrate-validate migrate-status
 
 DATA_DIR := ./data
 DOCKER_DATA_DIR := /tmp/discopanel
 DB_FILE := $(DATA_DIR)/discopanel.db
 FRONTEND_DIR := web/discopanel
 DISCOPANEL_BIN := build/discopanel
+DISCOPANEL_CLI_BIN := build/discopanel-cli
 BUF_IMAGE := bufbuild/buf:1.71.0
 BUF_RUN := docker run --rm \
 	--volume "$(shell pwd):/workspace" \
@@ -64,16 +65,25 @@ prod: build-frontend
 	@echo "Building for production..."
 	@mkdir -p $(DATA_DIR)
 	go build -o $(DISCOPANEL_BIN) cmd/discopanel/main.go
+	ln -sf discopanel $(DISCOPANEL_CLI_BIN)
 
 # Build frontend for production
 build-frontend:
 	@echo "Building frontend..."
 	cd $(FRONTEND_DIR) && npm run build
 
+# Build CLI symlink / binary
+build-cli:
+	@echo "Building Discopanel..."
+	@mkdir -p build
+	go build -o $(DISCOPANEL_BIN) cmd/discopanel/main.go
+	ln -sf discopanel $(DISCOPANEL_CLI_BIN)
+
 # Build backend with embedded frontend
 build: build-frontend
 	@echo "Building backend with embedded frontend..."
 	go build -o $(DISCOPANEL_BIN) cmd/discopanel/main.go
+	ln -sf discopanel $(DISCOPANEL_CLI_BIN)
 
 # Build and push Docker image to :dev tag
 image:
@@ -94,6 +104,10 @@ clean:
 	@if [ -f "$(DISCOPANEL_BIN)" ]; then \
 		echo "Removing backend binary..."; \
 		rm -f $(DISCOPANEL_BIN); \
+	fi
+	@if [ -L "$(DISCOPANEL_CLI_BIN)" ] || [ -f "$(DISCOPANEL_CLI_BIN)" ]; then \
+		echo "Removing CLI symlink..."; \
+		rm -f $(DISCOPANEL_CLI_BIN); \
 	fi
 	@if [ -f "discopanel.db" ]; then \
 		echo "Removing old database file..."; \

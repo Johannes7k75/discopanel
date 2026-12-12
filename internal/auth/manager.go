@@ -248,6 +248,33 @@ func (m *Manager) ChangePassword(ctx context.Context, userID, oldPassword, newPa
 	return m.store.UpdateUser(ctx, user)
 }
 
+// ResetPassword sets a new password for a local user without requiring the current password.
+// Used by administrators and CLI tools. All active sessions for this user are invalidated.
+func (m *Manager) ResetPassword(ctx context.Context, userID, newPassword string) error {
+	user, err := m.store.GetUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+
+	if user.AuthProvider != v1.AuthProvider_AUTH_PROVIDER_LOCAL {
+		return fmt.Errorf("password reset only available for local users (user is %s)", user.AuthProvider)
+	}
+
+	hashedPassword, err := hashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("failed to hash password: %w", err)
+	}
+
+	user.PasswordHash = hashedPassword
+	if err := m.store.UpdateUser(ctx, user); err != nil {
+		return fmt.Errorf("failed to update user: %w", err)
+	}
+
+	_ = m.store.DeleteSessionsByUser(ctx, user.Id)
+	return nil
+}
+
+
 func (m *Manager) AnonymousUser() *v1.User {
 	return &v1.User{
 		Id:           "anonymous",

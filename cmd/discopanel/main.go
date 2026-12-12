@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/discohaus/discopanel/internal/alias"
+	"github.com/discohaus/discopanel/internal/cli"
 	"github.com/discohaus/discopanel/internal/command"
 	storage "github.com/discohaus/discopanel/internal/db"
 	"github.com/discohaus/discopanel/internal/docker"
@@ -34,14 +34,17 @@ import (
 )
 
 func main() {
-	var configPath = flag.String("config", "", "Path to config file, default locations searched when empty")
-	flag.Parse()
-
-	// Load configuration
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to load configuration: %v\n", err)
+	cli.SetServerRunner(runServer)
+	if err := cli.Execute(); err != nil {
 		os.Exit(1)
+	}
+}
+
+func runServer(configPath string) error {
+	// Load configuration
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return fmt.Errorf("failed to load configuration: %w", err)
 	}
 
 	// Init logger
@@ -510,4 +513,5 @@ func main() {
 	}
 
 	log.Info("Server stopped\n")
+	return nil
 }

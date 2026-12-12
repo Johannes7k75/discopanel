@@ -939,3 +939,27 @@ func (s *Store) SaveModChoice(ctx context.Context, mod *v1.Mod) error {
 			"ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
 		mod.Id, mod.ServerId, mod.FileName, mod.DisplayName, mod.Version, mod.ModId, mod.FileSize, uploaded, now, mod.Enabled).Error
 }
+
+// GetUserByIdentifier loads a user by their UUID or username. Local auth users are prioritized.
+func (s *Store) GetUserByIdentifier(ctx context.Context, idOrUsername string) (*v1.User, error) {
+	if user, err := s.GetUser(ctx, idOrUsername); err == nil && user != nil {
+		return user, nil
+	}
+	if user, err := s.GetUserByUsernameAndProvider(ctx, idOrUsername, v1.AuthProvider_AUTH_PROVIDER_LOCAL); err == nil && user != nil {
+		return user, nil
+	}
+	var user v1.User
+	if err := s.db.WithContext(ctx).Where("username = ?", idOrUsername).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("user %q not found: %w", idOrUsername, gorm.ErrRecordNotFound)
+		}
+		return nil, err
+	}
+	return &user, nil
+}
+
+// DeleteSessionsByUser invalidates all active sessions for a user
+func (s *Store) DeleteSessionsByUser(ctx context.Context, userID string) error {
+	return s.db.WithContext(ctx).Where("user_id = ?", userID).Delete(&v1.Session{}).Error
+}
+
