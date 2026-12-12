@@ -16,6 +16,13 @@
 	import { ServerStatus } from '$lib/proto/discopanel/v1/storage_pb';
 	import type { UpdateServerRequest } from '$lib/proto/discopanel/v1/server_pb';
 	import { UpdateServerRequestSchema } from '$lib/proto/discopanel/v1/server_pb';
+	import {
+		ReleaseType,
+		ReleaseTypeSchema,
+		type IndexedModpack
+	} from '$lib/proto/discopanel/v1/storage_pb';
+	import type { Version } from '$lib/proto/discopanel/v1/modpack_pb';
+	import { enumLabel } from '$lib/proto-meta';
 	import type {
 		GetMinecraftVersionsResponse,
 		GetDockerImagesResponse,
@@ -36,13 +43,14 @@
 	let { server, onUpdate }: Props = $props();
 
 	// Old section anchors stay valid for shared links
-	const SECTION_IDS = ['general', 'runtime', 'network', 'lifecycle', 'container'];
+	const SECTION_IDS = ['general', 'runtime', 'modpack', 'network', 'lifecycle', 'container'];
 
 	const FIELD_KEYS = [
 		'name',
 		'description',
 		'mcVersion',
 		'modLoader',
+		'modpackVersion',
 		'memory',
 		'memoryMin',
 		'memoryMax',
@@ -114,9 +122,11 @@
 			case 'description':
 				return formData.description !== (server.description || '');
 			case 'mcVersion':
-				return formData.mcVersion !== server.mcVersion;
+				return !hasModpack && formData.mcVersion !== server.mcVersion;
 			case 'modLoader':
-				return formData.modLoader !== server.modLoader;
+				return !hasModpack && formData.modLoader !== server.modLoader;
+			case 'modpackVersion':
+				return modpackVersionDirty || forceReprovisionDirty;
 			case 'memory':
 				return formData.memory !== server.memory;
 			case 'memoryMin':
@@ -163,6 +173,38 @@
 		modLoaders.find((l) => l.loader === formData.modLoader)?.displayName || 'Select a mod loader'
 	);
 
+	// --- Modpack switcher state ---
+	// The server has no modpackId field; pack usage is only visible via server
+	// properties (cfSlug/cfFileId, modrinthModpack/modrinthVersion, cfModpackZip,
+	// legacy cfPageUrl).
+	type ModpackSource = 'curseforge' | 'modrinth' | 'manual' | null;
+
+	let modpack = $state<IndexedModpack | null>(null);
+	let modpackSource = $state<ModpackSource>(null);
+	let modpackVersions = $state<Version[]>([]);
+	let currentVersionId = $state(''); // Version.id, '' = latest (unpinned)
+	let selectedVersionId = $state('');
+	let storedVersionPin = $state(''); // raw pin from server properties
+	let loadingModpack = $state(true);
+	let modpackError = $state<string | null>(null);
+	let forceReprovision = $state(false);
+
+	let hasModpack = $derived(modpackSource !== null);
+	let switchableModpack = $derived(
+		hasModpack && modpack !== null && modpackSource !== 'manual'
+	);
+	let modpackVersionDirty = $derived(
+		switchableModpack && selectedVersionId !== currentVersionId
+	);
+	let forceReprovisionDirty = $derived(switchableModpack && forceReprovision);
+
+	let currentVersion = $derived(
+		currentVersionId ? modpackVersions.find((v) => v.id === currentVersionId) : undefined
+	);
+	let selectedVersion = $derived(
+		selectedVersionId ? modpackVersions.find((v) => v.id === selectedVersionId) : undefined
+	);
+
 	// Rebuild the form when viewing a different server
 	let previousServerId = $state(server.id);
 	$effect(() => {
@@ -173,12 +215,14 @@
 				saving = false;
 				uploadedFavicon = '';
 				loadOptions();
+				loadModpackState();
 			});
 		}
 	});
 
 	onMount(() => {
 		loadOptions();
+		loadModpackState();
 		checkUrlHash();
 		window.addEventListener('hashchange', checkUrlHash);
 		return () => window.removeEventListener('hashchange', checkUrlHash);
@@ -216,16 +260,50 @@
 
 	async function save() {
 		if (!dirty || saving) return;
+		if ((modpackVersionDirty || forceReprovisionDirty) && !stopped) {
+			notify.error('Stop the server before changing the modpack version');
+			return;
+		}
 		saving = true;
+		const versionChanged = modpackVersionDirty;
+		const reprovisionRequested = forceReprovisionDirty;
 		try {
+			let modpackId = '';
+			let modpackVersionId = '';
+			if (versionChanged && modpack) {
+				const selected = modpackVersions.find((v) => v.id === selectedVersionId);
+				// Same mapping as server creation: Modrinth prefers the
+				// version number, CurseForge takes the file id.
+				modpackId = modpack.id;
+				modpackVersionId =
+					modpackSource === 'modrinth' && selected?.versionNumber
+						? selected.versionNumber
+						: selectedVersionId;
+			}
 			await rpcClient.server.updateServer(
 				create(UpdateServerRequestSchema, {
 					...formData,
+					modpackId,
+					modpackVersionId,
 					clearAdditionalPorts: (formData.additionalPorts?.length ?? 0) === 0
 				})
 			);
+			if (versionChanged) currentVersionId = selectedVersionId;
+			if (reprovisionRequested) {
+				// Second recreation on purpose: UpdateServer already recreated the
+				// container with the new pin, this arms the one-shot re-provision flag.
+				await rpcClient.properties.updateServerProperties({
+					serverId: server.id,
+					updates: { forceProvision: 'true' }
+				});
+				forceReprovision = false;
+			}
 			notify.success(
-				stopped ? 'Settings saved' : 'Settings saved. Restart the server to apply changes.'
+				versionChanged || reprovisionRequested
+					? 'Modpack updated. Container was recreated — start the server to re-sync.'
+					: stopped
+						? 'Settings saved'
+						: 'Settings saved. Restart the server to apply changes.'
 			);
 			onUpdate?.();
 		} catch (error) {
@@ -238,6 +316,131 @@
 
 	function reset() {
 		formData = buildFormData();
+		if (switchableModpack) selectedVersionId = currentVersionId;
+		forceReprovision = false;
+	}
+
+	function resetModpackState() {
+		modpack = null;
+		modpackSource = null;
+		modpackVersions = [];
+		currentVersionId = '';
+		selectedVersionId = '';
+		storedVersionPin = '';
+		modpackError = null;
+		forceReprovision = false;
+	}
+
+	async function loadModpackState() {
+		const serverId = server.id;
+		resetModpackState();
+		loadingModpack = true;
+		try {
+			const response = await rpcClient.properties.getServerProperties({ serverId });
+			if (server.id !== serverId) return;
+			const props = new Map(
+				response.categories.flatMap((c) => c.properties).map((p) => [p.key, p.value])
+			);
+			const cfZip = props.get('cfModpackZip') || '';
+			const cfSlug = props.get('cfSlug') || '';
+			const cfFileId = props.get('cfFileId') || '';
+			const cfPageUrl = props.get('cfPageUrl') || '';
+			const mrPack = props.get('modrinthModpack') || '';
+			const mrVersion = props.get('modrinthVersion') || '';
+
+			if (cfZip) {
+				modpackSource = 'manual';
+			} else if (cfSlug || cfPageUrl) {
+				modpackSource = 'curseforge';
+				if (cfFileId) storedVersionPin = cfFileId;
+				if (cfSlug) {
+					try {
+						const result = await rpcClient.modpack.searchModpacks({
+							query: cfSlug,
+							page: 1,
+							pageSize: 10
+						});
+						if (server.id !== serverId) return;
+						modpack = result.modpacks.find((m) => m.slug === cfSlug) ?? null;
+					} catch (e) {
+						console.error('Failed to resolve modpack by slug:', e);
+					}
+				} else {
+					// Legacy pin format: <page url>/files/<file id>
+					const marker = '/files/';
+					const idx = cfPageUrl.lastIndexOf(marker);
+					const baseUrl = idx > 0 ? cfPageUrl.slice(0, idx) : cfPageUrl;
+					if (idx > 0) storedVersionPin = cfPageUrl.slice(idx + marker.length);
+					try {
+						const result = await rpcClient.modpack.getModpackByURL({ url: baseUrl });
+						if (server.id !== serverId) return;
+						modpack = result.modpack ?? null;
+					} catch (e) {
+						console.error('Failed to resolve modpack by URL:', e);
+					}
+				}
+				if (!modpack) {
+					modpackError = 'A CurseForge pack is configured, but it was not found in the index.';
+				}
+			} else if (mrPack) {
+				modpackSource = 'modrinth';
+				storedVersionPin = mrVersion;
+				// modrinthModpack is a slug, id, URL, or local path; the indexed
+				// lookup keys on indexer_id, fall back to a local id lookup.
+				try {
+					const result = await rpcClient.modpack.searchModpacks({
+						query: mrPack,
+						indexer: 'modrinth',
+						page: 1,
+						pageSize: 10
+					});
+					if (server.id !== serverId) return;
+					modpack =
+						result.modpacks.find((m) => m.indexerId === mrPack) ??
+						result.modpacks[0] ??
+						null;
+					if (!modpack) {
+						const byId = await rpcClient.modpack.getModpack({ id: mrPack });
+						if (server.id !== serverId) return;
+						modpack = byId.modpack ?? null;
+					}
+				} catch (e) {
+					console.error('Failed to resolve modrinth modpack:', e);
+				}
+				if (!modpack) {
+					modpackError = `Modrinth pack "${mrPack}" is configured, but it was not found in the index.`;
+				}
+			} else {
+				return;
+			}
+
+			if (modpack && modpackSource !== 'manual') {
+				try {
+					const versions = await rpcClient.modpack.getModpackVersions({ id: modpack.id });
+					if (server.id !== serverId) return;
+					modpackVersions = versions.versions || [];
+				} catch (e) {
+					console.error('Failed to load modpack versions:', e);
+					modpackError =
+						'Could not load pack versions (CurseForge needs an API key in global settings).';
+					return;
+				}
+				if (!storedVersionPin || storedVersionPin === 'latest') {
+					currentVersionId = '';
+				} else {
+					const match = modpackVersions.find(
+						(v) => v.id === storedVersionPin || v.versionNumber === storedVersionPin
+					);
+					currentVersionId = match ? match.id : storedVersionPin;
+				}
+				selectedVersionId = currentVersionId;
+			}
+		} catch (e) {
+			console.error('Failed to load modpack state:', e);
+			modpackError = 'Failed to load modpack state from server properties.';
+		} finally {
+			if (server.id === serverId) loadingModpack = false;
+		}
 	}
 
 	async function handleIconSelect(e: Event) {
@@ -361,10 +564,10 @@
 					class="grid gap-x-4 gap-y-4 rounded-xl border bg-card p-4 sm:grid-cols-2 xl:grid-cols-3"
 				>
 					<div id="panel-mcVersion" class={ring('panel-mcVersion')}>
-						{@render fieldLabel('mcVersion', 'mc_version', 'Minecraft version', !stopped)}
+						{@render fieldLabel('mcVersion', 'mc_version', 'Minecraft version', !stopped || hasModpack)}
 						<Select
 							type="single"
-							disabled={loadingOptions || !stopped}
+							disabled={loadingOptions || loadingModpack || !stopped || hasModpack}
 							value={formData.mcVersion}
 							onValueChange={(value: string | undefined) => (formData.mcVersion = value || '')}
 						>
@@ -379,13 +582,18 @@
 								{/if}
 							</SelectContent>
 						</Select>
+						{#if hasModpack}
+							<p class="mt-1.5 text-[11px] text-muted-foreground">
+								Managed by the modpack — change the pack version instead.
+							</p>
+						{/if}
 					</div>
 
 					<div id="panel-modLoader" class={ring('panel-modLoader')}>
-						{@render fieldLabel('modLoader', 'mod_loader', 'Mod loader', !stopped)}
+						{@render fieldLabel('modLoader', 'mod_loader', 'Mod loader', !stopped || hasModpack)}
 						<Select
 							type="single"
-							disabled={loadingOptions || !stopped}
+							disabled={loadingOptions || loadingModpack || !stopped || hasModpack}
 							value={selectableLoaders.find((l) => l.loader === formData.modLoader)?.name ?? ''}
 							onValueChange={(value: string) => {
 								const picked = selectableLoaders.find((l) => l.name === value);
@@ -403,6 +611,11 @@
 								{/if}
 							</SelectContent>
 						</Select>
+						{#if hasModpack}
+							<p class="mt-1.5 text-[11px] text-muted-foreground">
+								Managed by the modpack — change the pack version instead.
+							</p>
+						{/if}
 					</div>
 
 					<div id="panel-maxPlayers" class={ring('panel-maxPlayers')}>
@@ -431,6 +644,122 @@
 					</div>
 				</div>
 			</section>
+
+			{#if loadingModpack}
+				<p class="flex items-center gap-2 text-xs text-muted-foreground">
+					<Loader2 class="size-3.5 animate-spin" />
+					Checking modpack configuration...
+				</p>
+			{:else if hasModpack}
+				<section id="modpack" class="scroll-mt-4">
+					<h3 class="mb-2 text-sm font-medium">Modpack</h3>
+					<div
+						id="panel-modpackVersion"
+						class="rounded-xl border bg-card p-4 {ring('panel-modpackVersion')}"
+					>
+						{#if modpackSource === 'manual'}
+							<p class="text-sm">Custom uploaded modpack — version switching is not available.</p>
+							<p class="mt-1 text-xs text-muted-foreground">
+								Minecraft version and mod loader are managed by the uploaded pack.
+							</p>
+						{:else if modpack}
+							<div class="flex items-start gap-3">
+								{#if modpack.logoUrl}
+									<img
+										src={modpack.logoUrl}
+										alt={modpack.name}
+										class="size-12 rounded-md object-cover"
+									/>
+								{/if}
+								<div class="min-w-0 flex-1">
+									<div class="flex flex-wrap items-center gap-2">
+										<span class="text-sm font-medium">{modpack.name}</span>
+										<span class="text-[11px] text-muted-foreground">{modpack.indexer}</span>
+										{#if fieldDirty('modpackVersion')}
+											<span
+												class="size-1.5 rounded-full bg-status-busy"
+												title="Unsaved change"
+											></span>
+										{/if}
+									</div>
+									<p class="mt-0.5 text-xs text-muted-foreground">
+										Currently: {currentVersion?.displayName ??
+											(storedVersionPin || 'Latest version')}
+									</p>
+									<div class="mt-3 max-w-xs space-y-1">
+										<Label for="modpack_version" class="text-xs text-muted-foreground">
+											Pack version
+										</Label>
+										<Select
+											type="single"
+											value={selectedVersionId}
+											onValueChange={(v) => (selectedVersionId = v || '')}
+											disabled={saving || !stopped}
+										>
+											<SelectTrigger id="modpack_version" class="h-9 w-full">
+												<span class="truncate text-sm">
+													{selectedVersionId
+														? (selectedVersion?.displayName ?? storedVersionPin)
+														: 'Latest version'}
+												</span>
+											</SelectTrigger>
+											<SelectContent>
+												<SelectItem value="">Latest version</SelectItem>
+												{#each modpackVersions as version (version.id)}
+													<SelectItem value={version.id}>
+														{version.displayName}
+														{#if version.releaseType && version.releaseType !== ReleaseType.RELEASE}
+															({enumLabel(ReleaseTypeSchema, version.releaseType)})
+														{/if}
+													</SelectItem>
+												{/each}
+											</SelectContent>
+										</Select>
+									</div>
+									{#if modpackVersionDirty}
+										<p class="mt-2 text-xs text-muted-foreground">
+											Changing from {currentVersion?.displayName ??
+												(storedVersionPin || 'latest')} to {selectedVersion?.displayName ??
+												'latest'} recreates the container. Your added mods and configs are kept;
+											removed pack files are re-synced on next start. A detailed per-file diff is
+											not available yet.
+										</p>
+									{/if}
+									<div class="mt-3 flex items-center justify-between gap-4">
+										<div class="min-w-0">
+											<Label for="modpack_force" class="text-sm font-medium">
+												Force re-provision
+											</Label>
+											<p class="mt-0.5 text-xs text-muted-foreground">
+												Re-provision server files on next start (cleared after start)
+											</p>
+										</div>
+										<Switch
+											id="modpack_force"
+											checked={forceReprovision}
+											disabled={saving}
+											onCheckedChange={(checked) => (forceReprovision = checked)}
+										/>
+									</div>
+								</div>
+							</div>
+						{:else}
+							<p class="text-sm">
+								A modpack is configured for this server, but it was not found in the index.
+							</p>
+							{#if modpackError}
+								<p class="mt-1 text-xs text-muted-foreground">{modpackError}</p>
+							{/if}
+							<p class="mt-1 text-xs text-muted-foreground">
+								Change the pin manually in the Properties tab (CurseForge / Modrinth).
+							</p>
+						{/if}
+						{#if modpackError && modpack}
+							<p class="mt-2 text-xs text-muted-foreground">{modpackError}</p>
+						{/if}
+					</div>
+				</section>
+			{/if}
 
 			<div class="grid items-start gap-7 lg:grid-cols-5 lg:gap-4">
 				<section id="general" class="scroll-mt-4 lg:col-span-3">
