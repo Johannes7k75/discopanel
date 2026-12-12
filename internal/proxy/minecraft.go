@@ -209,20 +209,16 @@ func (p *MinecraftProxy) handleConnection(clientConn net.Conn) {
 	if len(addressParts) > 1 {
 		// Forge client detected - preserve all FML protocol data
 		originalHost := addressParts[0]
-		addressParts[0] = "localhost"
+		fmlVersion := addressParts[1]
+		p.logger.Debug("Forge handshake detected - FML version: %s, original host: %s", fmlVersion, originalHost)
 
-		if len(addressParts) >= 2 {
-			fmlVersion := addressParts[1]
-			p.logger.Debug("Forge handshake detected - FML version: %s, original host: %s", fmlVersion, originalHost)
-
-			if len(addressParts) > 2 {
-				p.logger.Debug("Additional FML data segments: %d", len(addressParts)-2)
-			}
+		if len(addressParts) > 2 {
+			p.logger.Debug("Additional FML data segments: %d", len(addressParts)-2)
 		}
 
 		handshake.ServerAddress = strings.Join(addressParts, "\x00")
 	} else {
-		handshake.ServerAddress = "localhost"
+		handshake.ServerAddress = addressParts[0]
 	}
 	handshake.ServerPort = uint16(route.BackendPort)
 
