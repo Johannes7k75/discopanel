@@ -226,6 +226,11 @@ var clientNoiseTokens = func() map[string]bool {
 	return noise
 }()
 
+// IsKnownClientMod reports whether a slug or jar name matches a known client-only mod.
+func IsKnownClientMod(name string) bool {
+	return knownClientMod(name)
+}
+
 // Reports whether a slug or jar names a client mod
 func knownClientMod(name string) bool {
 	return clientOnlyKeys[clientModKey(name)]

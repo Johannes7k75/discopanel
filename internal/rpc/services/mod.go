@@ -2,12 +2,20 @@ package services
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha512"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,8 +30,10 @@ import (
 	"github.com/discohaus/discopanel/pkg/indexers/fuego"
 	"github.com/discohaus/discopanel/pkg/logger"
 	"github.com/discohaus/discopanel/pkg/minecraft"
+	"github.com/discohaus/discopanel/pkg/packwiz"
 	v1 "github.com/discohaus/discopanel/pkg/proto/discopanel/v1"
 	"github.com/discohaus/discopanel/pkg/proto/discopanel/v1/discopanelv1connect"
+	"github.com/discohaus/discopanel/pkg/protometa"
 	"github.com/discohaus/discopanel/pkg/transfer"
 	utils "github.com/discohaus/discopanel/pkg/utils"
 	"github.com/google/uuid"
@@ -185,11 +195,118 @@ func (s *ModService) ListMods(ctx context.Context, req *connect.Request[v1.ListM
 			mods = append(mods, m)
 		}
 	}
-	s.applyCFNames(ctx, msg.ServerId, modsDir, mods)
+	unindexed := s.applyIndexMetadata(modsDir, mods)
+	s.applyCFNames(ctx, msg.ServerId, modsDir, unindexed)
 
 	return connect.NewResponse(&v1.ListModsResponse{
 		Mods: mods,
 	}), nil
+}
+
+func packwizToProto(entry *packwiz.ModIndex) *v1.ModIndexMetadata {
+	if entry == nil {
+		return nil
+	}
+	provider := v1.ModProvider_MOD_PROVIDER_UNSPECIFIED
+	switch entry.Provider() {
+	case packwiz.ProviderModrinth:
+		provider = v1.ModProvider_MOD_PROVIDER_MODRINTH
+	case packwiz.ProviderCurseForge:
+		provider = v1.ModProvider_MOD_PROVIDER_CURSEFORGE
+	}
+	rt := v1.ReleaseType_RELEASE_TYPE_RELEASE
+	if entry.ReleaseType != "" {
+		if parsed, ok := protometa.FromName[v1.ReleaseType](strings.ToLower(entry.ReleaseType)); ok {
+			rt = parsed
+		}
+	}
+	return &v1.ModIndexMetadata{
+		Provider:      provider,
+		ProjectId:     entry.ProjectID(),
+		VersionId:     entry.VersionID(),
+		Slug:          entry.Slug,
+		Name:          entry.Name,
+		VersionNumber: entry.VersionNumber,
+		ReleaseType:   rt,
+		Side:          entry.Side,
+		Pinned:        entry.Pin,
+		Loaders:       entry.Loaders,
+		McVersions:    entry.McVersions,
+		WebsiteUrl:    entry.WebsiteURL(),
+		Hash:          entry.Download.Hash,
+		HashFormat:    entry.Download.HashFormat,
+	}
+}
+
+// Attaches Packwiz .index metadata onto matching mod rows and returns unindexed mods.
+func (s *ModService) applyIndexMetadata(modsDir string, mods []*v1.Mod) []*v1.Mod {
+	entries, err := packwiz.LoadDir(modsDir)
+	if err != nil {
+		s.log.Debug("Failed to load packwiz index in %s: %v", modsDir, err)
+		return mods
+	}
+	if len(entries) == 0 {
+		return mods
+	}
+	byFile := packwiz.IndexByFilename(entries)
+	var unindexed []*v1.Mod
+	for _, m := range mods {
+		if entry := byFile[m.FileName]; entry != nil {
+			m.IndexMeta = packwizToProto(entry)
+			if entry.Name != "" {
+				m.DisplayName = entry.Name
+			}
+		} else {
+			unindexed = append(unindexed, m)
+		}
+	}
+	return unindexed
+}
+
+func (s *ModService) attachModIndex(modsDir string, mod *v1.Mod) {
+	if mod == nil {
+		return
+	}
+	if entry, err := packwiz.FindByFilename(modsDir, mod.FileName); err == nil && entry != nil {
+		mod.IndexMeta = packwizToProto(entry)
+		if entry.Name != "" {
+			mod.DisplayName = entry.Name
+		}
+	}
+}
+
+func fileMatchesHash(path, algo, want string) bool {
+	if want == "" || algo == "" {
+		return true
+	}
+	switch strings.ToLower(algo) {
+	case "murmur2":
+		fp, err := utils.CFFingerprintFile(path)
+		if err != nil {
+			return false
+		}
+		return strconv.FormatUint(uint64(fp), 10) == strings.TrimSpace(want)
+	}
+	var h hash.Hash
+	switch strings.ToLower(algo) {
+	case "sha512":
+		h = sha512.New()
+	case "sha1":
+		h = sha1.New()
+	case "md5":
+		h = md5.New()
+	default:
+		return true
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), want)
 }
 
 // Cache key ties an identity verdict to one file state
@@ -347,8 +464,10 @@ func (s *ModService) GetMod(ctx context.Context, req *connect.Request[v1.GetModR
 		return nil, connect.NewError(connect.CodeNotFound, errors.New("mod not found"))
 	}
 
+	mod := modFromFile(msg.ServerId, dir, name, enabled, info)
+	s.attachModIndex(modsDir, mod)
 	return connect.NewResponse(&v1.GetModResponse{
-		Mod: modFromFile(msg.ServerId, dir, name, enabled, info),
+		Mod: mod,
 	}), nil
 }
 
@@ -380,6 +499,24 @@ func (s *ModService) ImportUploadedMod(ctx context.Context, req *connect.Request
 		return nil, err
 	}
 	s.uploadManager.CleanupSession(msg.UploadSessionId)
+
+	// Drop stale packwiz metadata if an upload overwrote the same filename with different bytes.
+	if modsDir := minecraft.GetModsPath(server.DataPath, server.ModLoader); modsDir != "" {
+		if entry, err := packwiz.FindByFilename(modsDir, mod.FileName); err == nil && entry != nil {
+			jarDir := modsDir
+			if !mod.Enabled {
+				jarDir = modsDir + "_disabled"
+			}
+			if !fileMatchesHash(filepath.Join(jarDir, mod.FileName), entry.Download.HashFormat, entry.Download.Hash) {
+				_ = packwiz.DeleteFile(entry.FilePath)
+			} else {
+				mod.IndexMeta = packwizToProto(entry)
+				if entry.Name != "" {
+					mod.DisplayName = entry.Name
+				}
+			}
+		}
+	}
 
 	return connect.NewResponse(&v1.ImportUploadedModResponse{
 		Mod:        mod,
@@ -558,6 +695,27 @@ func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.Upda
 		}
 	}
 
+	// Handle pinning in Packwiz .index metadata
+	var indexEntry *packwiz.ModIndex
+	if entry, err := packwiz.FindByFilename(modsDir, modFileName); err != nil {
+		s.log.Error("Failed to read mod index for %s: %v", modFileName, err)
+		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to read mod metadata"))
+	} else {
+		indexEntry = entry
+	}
+	if msg.Pinned != nil {
+		if indexEntry == nil {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, errors.New("only indexed mods can be pinned"))
+		}
+		if indexEntry.Pin != *msg.Pinned {
+			indexEntry.Pin = *msg.Pinned
+			if _, err := packwiz.Write(modsDir, indexEntry); err != nil {
+				s.log.Error("Failed to update mod pin for %s: %v", modFileName, err)
+				return nil, connect.NewError(connect.CodeInternal, errors.New("failed to save mod pin state"))
+			}
+		}
+	}
+
 	// Build response from the post move location
 	finalDir := modsDir
 	if !finalEnabled {
@@ -565,6 +723,12 @@ func (s *ModService) UpdateMod(ctx context.Context, req *connect.Request[v1.Upda
 	}
 	mod := modFromFile(msg.ServerId, finalDir, modFileName, finalEnabled, modInfo)
 	mod.UpdatedAt = timestamppb.Now()
+	if indexEntry != nil {
+		mod.IndexMeta = packwizToProto(indexEntry)
+		if indexEntry.Name != "" {
+			mod.DisplayName = indexEntry.Name
+		}
+	}
 
 	// Row stores the choice, automated passes obey it
 	if toggled {
@@ -599,6 +763,9 @@ func (s *ModService) DeleteMod(ctx context.Context, req *connect.Request[v1.Dele
 	if err := os.Remove(filepath.Join(dir, deletedName)); err != nil {
 		s.log.Error("Failed to delete mod file: %v", err)
 		return nil, connect.NewError(connect.CodeInternal, errors.New("failed to delete mod file"))
+	}
+	if err := packwiz.DeleteByFilename(modsDir, deletedName); err != nil {
+		s.log.Warn("Failed to remove packwiz metadata for %s: %v", deletedName, err)
 	}
 	// Choice row goes with the file
 	if err := s.store.DeleteMod(ctx, msg.ModId); err != nil {

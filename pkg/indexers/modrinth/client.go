@@ -166,6 +166,17 @@ func (c *Client) SearchModpacks(ctx context.Context, query string, gameVersion s
 
 // Searches projects of one type with facet filters
 func (c *Client) SearchProjects(ctx context.Context, query, projectType string, loaders, gameVersions []string, offset, limit int) (*SearchResponse, error) {
+	return c.SearchProjectsWithOptions(ctx, query, projectType, "downloads", loaders, gameVersions, false, offset, limit)
+}
+
+// Searches projects with explicit sort index and optional server-side compatibility facet
+func (c *Client) SearchProjectsWithOptions(ctx context.Context, query, projectType, index string, loaders, gameVersions []string, serverSideOnly bool, offset, limit int) (*SearchResponse, error) {
+	if projectType == "" {
+		projectType = "mod"
+	}
+	if index == "" {
+		index = "relevance"
+	}
 	facets := [][]string{
 		{fmt.Sprintf("project_type:%s", projectType)},
 	}
@@ -186,6 +197,14 @@ func (c *Client) SearchProjects(ctx context.Context, query, projectType string, 
 		facets = append(facets, group)
 	}
 
+	if serverSideOnly {
+		facets = append(facets, []string{
+			"server_side:required",
+			"server_side:optional",
+			"server_side:unknown",
+		})
+	}
+
 	facetsJSON, err := json.Marshal(facets)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal facets: %w", err)
@@ -196,7 +215,7 @@ func (c *Client) SearchProjects(ctx context.Context, query, projectType string, 
 		params.Set("query", query)
 	}
 	params.Set("facets", string(facetsJSON))
-	params.Set("index", "downloads") // Sort by downloads
+	params.Set("index", index)
 	params.Set("offset", strconv.Itoa(offset))
 	params.Set("limit", strconv.Itoa(limit))
 
@@ -216,6 +235,31 @@ func (c *Client) GetModpack(ctx context.Context, modpackID string) (*ProjectDeta
 	}
 
 	return &project, nil
+}
+
+const modrinthBatchLimit = 100
+
+// Retrieves full project details for multiple project IDs in batches.
+func (c *Client) GetProjects(ctx context.Context, ids []string) ([]ProjectDetails, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var out []ProjectDetails
+	for i := 0; i < len(ids); i += modrinthBatchLimit {
+		end := min(i+modrinthBatchLimit, len(ids))
+		idsJSON, err := json.Marshal(ids[i:end])
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal project ids: %w", err)
+		}
+		params := url.Values{}
+		params.Set("ids", string(idsJSON))
+		var batch []ProjectDetails
+		if err := c.http.DoJSON(ctx, fmt.Sprintf("%s/projects?%s", BaseURL(), params.Encode()), &batch); err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
+	}
+	return out, nil
 }
 
 // Retrieves project versions, filtered by loader and game version
@@ -251,4 +295,53 @@ func (c *Client) GetVersion(ctx context.Context, versionID string) (*Version, er
 		return nil, err
 	}
 	return &version, nil
+}
+
+// Retrieves multiple versions by their IDs in batches.
+func (c *Client) GetVersions(ctx context.Context, ids []string) ([]Version, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var out []Version
+	for i := 0; i < len(ids); i += modrinthBatchLimit {
+		end := min(i+modrinthBatchLimit, len(ids))
+		idsJSON, err := json.Marshal(ids[i:end])
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal version ids: %w", err)
+		}
+		params := url.Values{}
+		params.Set("ids", string(idsJSON))
+		var batch []Version
+		if err := c.http.DoJSON(ctx, fmt.Sprintf("%s/versions?%s", BaseURL(), params.Encode()), &batch); err != nil {
+			return nil, err
+		}
+		out = append(out, batch...)
+	}
+	return out, nil
+}
+
+// Resolves file hashes to Modrinth versions in batches ("sha512" or "sha1").
+func (c *Client) GetVersionsByHashes(ctx context.Context, hashes []string, algorithm string) (map[string]Version, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	if algorithm == "" {
+		algorithm = "sha512"
+	}
+	out := make(map[string]Version, len(hashes))
+	for i := 0; i < len(hashes); i += modrinthBatchLimit {
+		end := min(i+modrinthBatchLimit, len(hashes))
+		body := map[string]any{
+			"hashes":    hashes[i:end],
+			"algorithm": algorithm,
+		}
+		var batch map[string]Version
+		if err := c.http.PostJSON(ctx, fmt.Sprintf("%s/version_files", BaseURL()), body, &batch); err != nil {
+			return nil, err
+		}
+		for h, v := range batch {
+			out[strings.ToLower(h)] = v
+		}
+	}
+	return out, nil
 }

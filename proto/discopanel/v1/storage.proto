@@ -637,13 +637,21 @@ enum IconSource {
   ICON_SOURCE_MODPACK = 2 [(discopanel.options.v1.value) = {label: "Modpack"}];
 }
 
-// Stability channel of a modpack file
+// Stability channel of a modpack or mod file
 enum ReleaseType {
   option (discopanel.options.v1.enum_type) = {label: "Release Type"};
   RELEASE_TYPE_UNSPECIFIED = 0 [(discopanel.options.v1.value) = {label: "Unknown"}];
   RELEASE_TYPE_RELEASE = 1 [(discopanel.options.v1.value) = {label: "Release"}];
   RELEASE_TYPE_BETA = 2 [(discopanel.options.v1.value) = {label: "Beta"}];
   RELEASE_TYPE_ALPHA = 3 [(discopanel.options.v1.value) = {label: "Alpha"}];
+}
+
+// Upstream mod hosting platform
+enum ModProvider {
+  option (discopanel.options.v1.enum_type) = {label: "Mod Provider"};
+  MOD_PROVIDER_UNSPECIFIED = 0 [(discopanel.options.v1.value) = {label: "Unknown"}];
+  MOD_PROVIDER_MODRINTH = 1 [(discopanel.options.v1.value) = {label: "Modrinth"}];
+  MOD_PROVIDER_CURSEFORGE = 2 [(discopanel.options.v1.value) = {label: "CurseForge"}];
 }
 
 // Transport protocol for a mapped port
@@ -738,6 +746,7 @@ enum ServerActionKind {
   SERVER_ACTION_KIND_PROVISION_MC_VERSION = 43 [(discopanel.options.v1.value) = {label: "Version Pinned"}];
   SERVER_ACTION_KIND_MODPACK_UPDATE_AVAILABLE = 44 [(discopanel.options.v1.value) = {label: "Modpack Update Available"}];
   SERVER_ACTION_KIND_PROVISION_SWEEP = 45 [(discopanel.options.v1.value) = {label: "Stale Pack Files Removed"}];
+  SERVER_ACTION_KIND_MOD_UPDATE = 46 [(discopanel.options.v1.value) = {label: "Mod Updated"}];
 }
 
 // One container port for servers and modules alike
@@ -1319,6 +1328,24 @@ message CasbinRule {
   string v5 = 8 [(protogorm.v1.db) = {tag: "uniqueIndex:idx_casbin_rule,priority:7"}];
 }
 
+// Packwiz .index metadata loaded from disk alongside a mod jar
+message ModIndexMetadata {
+  ModProvider provider = 1;
+  string project_id = 2;
+  string version_id = 3;
+  string slug = 4;
+  string name = 5;
+  string version_number = 6;
+  ReleaseType release_type = 7;
+  string side = 8;
+  bool pinned = 9;
+  repeated string loaders = 10;
+  repeated string mc_versions = 11;
+  string website_url = 12;
+  string hash = 13;
+  string hash_format = 14;
+}
+
 // Server mod metadata
 message Mod {
   option (protogorm.v1.model) = {
@@ -1344,6 +1371,7 @@ message Mod {
   google.protobuf.Timestamp updated_at = 12 [(protogorm.v1.db) = {tag: "autoUpdateTime"}];
   bool enabled = 13 [(protogorm.v1.db) = {tag: "default:true"}];
   Server server = 14 [(protogorm.v1.db) = {tag: "constraint:OnDelete:CASCADE"}];
+  ModIndexMetadata index_meta = 15 [(protogorm.v1.db) = {skip: true}];
 }
 
 // Scheduled task definition

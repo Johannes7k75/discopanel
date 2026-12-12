@@ -133,6 +133,15 @@ func retryTransient(ctx context.Context, fn func() error) error {
 	return err
 }
 
+// DownloadFile fetches rawURL into dest using CAS caching, checksum verification, and transient retries.
+func (p *Provisioner) DownloadFile(ctx context.Context, rawURL, dest, hashAlgo, hashValue string) error {
+	var sum *checksum
+	if hashAlgo != "" && hashValue != "" && newHasher(hashAlgo) != nil {
+		sum = &checksum{algo: hashAlgo, value: hashValue}
+	}
+	return p.download(ctx, rawURL, dest, sum, nil, nil)
+}
+
 // Fetches url into dest with transient retry baked in
 func (p *Provisioner) download(ctx context.Context, rawURL, dest string, sum *checksum, headers map[string]string, report func(done, total int64)) error {
 	return retryTransient(ctx, func() error {

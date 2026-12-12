@@ -4,6 +4,7 @@ package discopanel.v1;
 
 import "discopanel/options/v1/options.proto";
 import "discopanel/v1/storage.proto";
+import "google/protobuf/timestamp.proto";
 
 option go_package = "github.com/discohaus/discopanel/pkg/proto/discopanel/v1;discopanelv1";
 
@@ -57,6 +58,96 @@ service ModService {
       object_id_field: "server_id"
     };
   }
+  // Get server catalog defaults and provider availability
+  rpc GetModCatalogContext(GetModCatalogContextRequest) returns (GetModCatalogContextResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Search browsable mods on Modrinth or CurseForge
+  rpc SearchCatalogMods(SearchCatalogModsRequest) returns (SearchCatalogModsResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Get detailed project metadata from Modrinth or CurseForge
+  rpc GetCatalogMod(GetCatalogModRequest) returns (GetCatalogModResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // List downloadable versions for a catalog mod
+  rpc GetCatalogModVersions(GetCatalogModVersionsRequest) returns (GetCatalogModVersionsResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Resolve selected mods and required transitive dependencies before install
+  rpc ResolveModInstallPlan(ResolveModInstallPlanRequest) returns (ResolveModInstallPlanResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Download and install a specific catalog mod version, writing Packwiz .index metadata
+  rpc InstallCatalogMod(InstallCatalogModRequest) returns (InstallCatalogModResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_CREATE
+      object_id_field: "server_id"
+    };
+  }
+  // Check indexed mods for newer compatible upstream versions
+  rpc CheckModUpdates(CheckModUpdatesRequest) returns (CheckModUpdatesResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Identify unindexed jars by hash and backfill Packwiz .index metadata
+  rpc IdentifyMods(IdentifyModsRequest) returns (IdentifyModsResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_UPDATE
+      object_id_field: "server_id"
+    };
+  }
+  // Look up upstream matches for a single installed mod by hash without modifying disk
+  rpc IdentifyMod(IdentifyModRequest) returns (IdentifyModResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_READ
+      object_id_field: "server_id"
+    };
+  }
+  // Link an existing installed mod jar to a Modrinth or CurseForge project in .index
+  rpc LinkMod(LinkModRequest) returns (LinkModResponse) {
+    option (discopanel.options.v1.perm) = {
+      resource: RESOURCE_TYPE_MODS
+      action: ACTION_TYPE_UPDATE
+      object_id_field: "server_id"
+    };
+  }
+}
+
+// Sort order for catalog mod search
+enum ModSearchSort {
+  MOD_SEARCH_SORT_UNSPECIFIED = 0;
+  MOD_SEARCH_SORT_RELEVANCE = 1;
+  MOD_SEARCH_SORT_DOWNLOADS = 2;
+  MOD_SEARCH_SORT_FOLLOWS = 3;
+  MOD_SEARCH_SORT_UPDATED = 4;
+  MOD_SEARCH_SORT_NEWEST = 5;
 }
 
 // Server mods request
@@ -119,6 +210,7 @@ message UpdateModRequest {
   string server_id = 1;
   string mod_id = 2;
   optional bool enabled = 5;
+  optional bool pinned = 6;
 }
 
 // Updated mod
@@ -135,4 +227,277 @@ message DeleteModRequest {
 // Deletion confirmation
 message DeleteModResponse {
   string message = 1;
+}
+
+// Server catalog context lookup
+message GetModCatalogContextRequest {
+  string server_id = 1;
+}
+
+// Server defaults and provider availability for mod catalog browsing
+message GetModCatalogContextResponse {
+  bool supports_catalog = 1;
+  string mc_version = 2;
+  repeated string loaders = 3;
+  string project_type = 4;
+  map<string, bool> providers_available = 5;
+}
+
+// Catalog search filters
+message SearchCatalogModsRequest {
+  string server_id = 1;
+  ModProvider provider = 2;
+  string query = 3;
+  string game_version = 4;
+  string mod_loader = 5;
+  ModSearchSort sort = 6;
+  bool server_side_only = 7;
+  int32 page = 8;
+  int32 page_size = 9;
+  string project_type = 10;
+}
+
+// Paginated catalog search hits
+message SearchCatalogModsResponse {
+  repeated CatalogMod mods = 1;
+  int32 total = 2;
+  int32 page = 3;
+  int32 page_size = 4;
+}
+
+// Catalog mod metadata entry
+message CatalogMod {
+  ModProvider provider = 1;
+  string project_id = 2;
+  string slug = 3;
+  string name = 4;
+  string summary = 5;
+  string author = 6;
+  string icon_url = 7;
+  string website_url = 8;
+  string source_url = 9;
+  string issues_url = 10;
+  string wiki_url = 11;
+  int64 downloads = 12;
+  int32 followers = 13;
+  repeated string categories = 14;
+  repeated string loaders = 15;
+  repeated string game_versions = 16;
+  string client_side = 17;
+  string server_side = 18;
+  bool is_client_only = 19;
+  google.protobuf.Timestamp date_modified = 20;
+  bool installed = 21;
+  string installed_version_id = 22;
+  string installed_version_number = 23;
+  string installed_mod_id = 24;
+}
+
+// Single catalog mod lookup
+message GetCatalogModRequest {
+  string server_id = 1;
+  ModProvider provider = 2;
+  string project_id = 3;
+}
+
+// Single catalog mod response
+message GetCatalogModResponse {
+  CatalogMod mod = 1;
+}
+
+// Catalog mod version listing request
+message GetCatalogModVersionsRequest {
+  string server_id = 1;
+  ModProvider provider = 2;
+  string project_id = 3;
+  string game_version = 4;
+  string mod_loader = 5;
+  bool include_all_versions = 6;
+}
+
+// Dependency declaration on a mod version
+message CatalogModDependency {
+  string project_id = 1;
+  string version_id = 2;
+  bool required = 3;
+  string name = 4;
+  string slug = 5;
+  string icon_url = 6;
+  string website_url = 7;
+  bool installed = 8;
+}
+
+// Downloadable catalog mod version
+message CatalogModVersion {
+  string version_id = 1;
+  string project_id = 2;
+  string name = 3;
+  string version_number = 4;
+  ReleaseType release_type = 5;
+  string changelog = 6;
+  google.protobuf.Timestamp file_date = 7;
+  int64 downloads = 8;
+  string file_name = 9;
+  int64 file_size = 10;
+  repeated string game_versions = 11;
+  repeated string loaders = 12;
+  bool is_client_only = 13;
+  repeated CatalogModDependency dependencies = 14;
+}
+
+// Catalog mod version listing response
+message GetCatalogModVersionsResponse {
+  repeated CatalogModVersion versions = 1;
+}
+
+// One selected mod queued for install review
+message ModSelection {
+  ModProvider provider = 1;
+  string project_id = 2;
+  string version_id = 3;
+}
+
+// Install plan resolution request
+message ResolveModInstallPlanRequest {
+  string server_id = 1;
+  repeated ModSelection selections = 2;
+  string game_version = 3;
+  string mod_loader = 4;
+}
+
+// Resolved install item for the review dialog
+message ResolvedModInstall {
+  ModProvider provider = 1;
+  string project_id = 2;
+  string slug = 3;
+  string name = 4;
+  string icon_url = 5;
+  string website_url = 6;
+  string version_id = 7;
+  string version_number = 8;
+  string version_name = 9;
+  ReleaseType release_type = 10;
+  string file_name = 11;
+  int64 file_size = 12;
+  bool is_dependency = 13;
+  repeated string required_by = 14;
+  bool is_client_only = 15;
+  string replaces_mod_id = 16;
+  string replaces_file_name = 17;
+  string replaces_version = 18;
+}
+
+// Resolved install plan and compatibility warnings
+message ResolveModInstallPlanResponse {
+  repeated ResolvedModInstall items = 1;
+  repeated string warnings = 2;
+}
+
+// Single catalog mod installation request
+message InstallCatalogModRequest {
+  string server_id = 1;
+  ModProvider provider = 2;
+  string project_id = 3;
+  string version_id = 4;
+  string replace_mod_id = 5;
+}
+
+// Installed catalog mod result
+message InstallCatalogModResponse {
+  Mod mod = 1;
+  repeated string superseded = 2;
+  string replaced_file_name = 3;
+}
+
+// Bulk mod update check request
+message CheckModUpdatesRequest {
+  string server_id = 1;
+  bool include_unstable = 2;
+  string game_version = 3;
+  string mod_loader = 4;
+}
+
+// Available update for one indexed mod
+message ModUpdateCandidate {
+  string mod_id = 1;
+  string file_name = 2;
+  string display_name = 3;
+  ModProvider provider = 4;
+  string project_id = 5;
+  string slug = 6;
+  string website_url = 7;
+  string current_version_id = 8;
+  string current_version_number = 9;
+  ReleaseType current_release_type = 10;
+  string target_version_id = 11;
+  string target_version_number = 12;
+  string target_version_name = 13;
+  ReleaseType target_release_type = 14;
+  string target_file_name = 15;
+  int64 target_file_size = 16;
+  google.protobuf.Timestamp target_file_date = 17;
+  string changelog = 18;
+  bool enabled = 19;
+}
+
+// Bulk mod update check result
+message CheckModUpdatesResponse {
+  repeated ModUpdateCandidate updates = 1;
+  int32 checked_count = 2;
+  int32 pinned_count = 3;
+  int32 unindexed_count = 4;
+  repeated string errors = 5;
+}
+
+// Hash-based identification request for unindexed mods
+message IdentifyModsRequest {
+  string server_id = 1;
+}
+
+// Hash-based identification result
+message IdentifyModsResponse {
+  int32 identified_count = 1;
+  int32 unmatched_count = 2;
+  repeated Mod identified_mods = 3;
+}
+
+// Single-mod hash identification lookup request
+message IdentifyModRequest {
+  string server_id = 1;
+  string mod_id = 2;
+}
+
+// Candidate upstream match for a single installed mod
+message IdentifiedModMatch {
+  ModProvider provider = 1;
+  string project_id = 2;
+  string version_id = 3;
+  string slug = 4;
+  string name = 5;
+  string icon_url = 6;
+  string author = 7;
+  string website_url = 8;
+  string version_number = 9;
+  string version_name = 10;
+  ReleaseType release_type = 11;
+  string file_name = 12;
+}
+
+// Single-mod hash identification result
+message IdentifyModResponse {
+  repeated IdentifiedModMatch matches = 1;
+}
+
+// Manual or confirmed link of an existing jar to an upstream project
+message LinkModRequest {
+  string server_id = 1;
+  string mod_id = 2;
+  ModProvider provider = 3;
+  string project_id = 4;
+  string version_id = 5;
+}
+
+// Linked mod result with refreshed Packwiz .index metadata
+message LinkModResponse {
+  Mod mod = 1;
 }

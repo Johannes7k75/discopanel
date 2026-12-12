@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +20,7 @@ const (
 	MinecraftGameID = 432
 	ModpackClassID  = 4471
 	ModsClassID     = 6
+	PluginsClassID  = 5
 )
 
 // CurseForge v1 API base: api.curseforge.com directly, the index's /curseforge prefix otherwise
@@ -163,8 +167,11 @@ type Dependency struct {
 	RelationType int `json:"relationType"`
 }
 
-// CurseForge relation type marking a required dependency
-const RelationRequiredDependency = 3
+// CurseForge relation types for file dependencies
+const (
+	RelationOptionalDependency = 2
+	RelationRequiredDependency = 3
+)
 
 type FileIndex struct {
 	GameVersion       string `json:"gameVersion"`
@@ -193,8 +200,31 @@ func (c *Client) SearchModpacks(ctx context.Context, query string, gameVersion s
 
 // Searches projects of one class sorted by popularity
 func (c *Client) SearchProjects(ctx context.Context, query string, classID int, gameVersion string, modLoader ModLoaderType, index, pageSize int) (*SearchModsResponse, error) {
+	return c.SearchProjectsWithSort(ctx, query, classID, gameVersion, modLoader, 2, index, pageSize)
+}
+
+// Searches projects of one class with explicit CurseForge sortField (clamped to CurseForge's 10,000 result window).
+func (c *Client) SearchProjectsWithSort(ctx context.Context, query string, classID int, gameVersion string, modLoader ModLoaderType, sortField int, index, pageSize int) (*SearchModsResponse, error) {
 	if c.missingKey() {
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	if pageSize > filesPageSize {
+		pageSize = filesPageSize
+	}
+	if index < 0 {
+		index = 0
+	}
+	if index >= filesMaxOffset {
+		return &SearchModsResponse{}, nil
+	}
+	if index+pageSize > filesMaxOffset {
+		pageSize = filesMaxOffset - index
+	}
+	if sortField <= 0 {
+		sortField = 2
 	}
 
 	params := url.Values{}
@@ -202,7 +232,7 @@ func (c *Client) SearchProjects(ctx context.Context, query string, classID int, 
 	params.Set("classId", strconv.Itoa(classID))
 	params.Set("index", strconv.Itoa(index))
 	params.Set("pageSize", strconv.Itoa(pageSize))
-	params.Set("sortField", "2") // Sort by popularity
+	params.Set("sortField", strconv.Itoa(sortField))
 	params.Set("sortOrder", "desc")
 
 	if query != "" {
@@ -233,12 +263,18 @@ const filesMaxOffset = 10000
 
 // Pages through every file of a project, newest first
 func (c *Client) GetModpackFiles(ctx context.Context, modID int, gameVersion string, modLoader ModLoaderType) ([]File, error) {
+	return c.GetModFilesBounded(ctx, modID, gameVersion, modLoader, 0)
+}
+
+// Pages through up to maxPages of project files (0 means unbounded), newest first.
+func (c *Client) GetModFilesBounded(ctx context.Context, modID int, gameVersion string, modLoader ModLoaderType, maxPages int) ([]File, error) {
 	if c.missingKey() {
 		return nil, indexers.NewAuthConfigError("fuego", "API key not configured")
 	}
 
 	var files []File
 	seen := make(map[int]bool)
+	pages := 0
 	for index := 0; index < filesMaxOffset; index += filesPageSize {
 		params := url.Values{}
 		params.Set("index", strconv.Itoa(index))
@@ -267,8 +303,9 @@ func (c *Client) GetModpackFiles(ctx context.Context, modID int, gameVersion str
 				added++
 			}
 		}
+		pages++
 		next := index + len(result.Data)
-		if added == 0 || len(result.Data) < filesPageSize || (result.Pagination.TotalCount > 0 && next >= result.Pagination.TotalCount) {
+		if added == 0 || len(result.Data) < filesPageSize || (result.Pagination.TotalCount > 0 && next >= result.Pagination.TotalCount) || (maxPages > 0 && pages >= maxPages) {
 			break
 		}
 	}
@@ -327,6 +364,46 @@ func (c *Client) GetFile(ctx context.Context, modID, fileID int) (*File, error) 
 		return nil, err
 	}
 	return &result.Data, nil
+}
+
+// Fetches plain-text changelog for a CurseForge file.
+func (c *Client) GetFileChangelog(ctx context.Context, modID, fileID int) (string, error) {
+	if c.missingKey() {
+		return "", indexers.NewAuthConfigError("fuego", "API key not configured")
+	}
+
+	var result struct {
+		Data string `json:"data"`
+	}
+	if err := c.http.DoJSON(ctx, fmt.Sprintf("%s/mods/%d/files/%d/changelog", BaseURL(), modID, fileID), &result); err != nil {
+		return "", err
+	}
+	return stripHTML(result.Data), nil
+}
+
+var (
+	cfBreakTagRe   = regexp.MustCompile(`(?i)<br\s*/?>|</p>|</div>|</li>|</h[1-6]>`)
+	cfListItemRe   = regexp.MustCompile(`(?i)<li[^>]*>`)
+	cfAnyTagRe     = regexp.MustCompile(`<[^>]+>`)
+	cfMultiBlankRe = regexp.MustCompile(`\n{3,}`)
+)
+
+func stripHTML(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	s := cfListItemRe.ReplaceAllString(raw, "• ")
+	s = cfBreakTagRe.ReplaceAllString(s, "\n")
+	s = cfAnyTagRe.ReplaceAllString(s, "")
+	s = html.UnescapeString(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	for i := range lines {
+		lines[i] = strings.TrimSpace(lines[i])
+	}
+	s = strings.Join(lines, "\n")
+	s = cfMultiBlankRe.ReplaceAllString(s, "\n\n")
+	return strings.TrimSpace(s)
 }
 
 // Bulk-fetches file metadata by ID
