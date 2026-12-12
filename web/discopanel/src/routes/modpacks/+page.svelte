@@ -84,6 +84,25 @@
 		selectedIndexer === 'fuego' && !!indexerStatus && !indexerStatus.indexersAvailable['fuego']
 	);
 
+	// Honors ?focus=<id> from the server settings link: scrolls to and highlights the card
+	let focusId = $state<string | null>(null);
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		const id = new URLSearchParams(window.location.search).get('focus');
+		if (id) focusId = id;
+	});
+	$effect(() => {
+		if (!focusId || loading) return;
+		const target = document.querySelector(`[data-modpack-id="${focusId}"]`);
+		if (!target) return;
+		target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+		target.classList.add('ring-2', 'ring-primary', 'ring-offset-2', 'ring-offset-background');
+		const t = setTimeout(() => {
+			target.classList.remove('ring-2', 'ring-primary', 'ring-offset-2', 'ring-offset-background');
+		}, 4000);
+		return () => clearTimeout(t);
+	});
+
 	onMount(() => {
 		initialLoad();
 		return registerRefresh(refreshView);
@@ -590,6 +609,7 @@
 						{@const loaders = modpack.modLoaders}
 						{@const versions = modpack.gameVersions}
 						<div
+							data-modpack-id={modpack.id}
 							class="flex flex-col rounded-xl border bg-card p-4 transition-all hover:border-primary/30 hover:shadow-sm"
 						>
 							<div class="flex items-start gap-3">
